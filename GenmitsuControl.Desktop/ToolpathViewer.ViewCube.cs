@@ -18,17 +18,21 @@ public sealed partial class ToolpathViewer
     private Vector3D _cameraRight = Unit(new Vector3D(1, 1, 0));
     private Vector3D _cameraUp = Unit(new Vector3D(-1, 1, 2));
     private string? _cubeHover;
+    private bool _cubeAreaHovered;
     private bool _cubeDragging;
     private double _cubeDragDistance;
 
     internal Vector3D CameraDirection => _cameraDirection;
     internal Vector3D CameraUp => _cameraUp;
+    internal double ViewCubeOpacity => _cubeAreaHovered || _cubeDragging ? 1 : 0.45;
     internal sealed record ViewCubeTarget(string Name, string Kind, Point Center);
 
     private sealed record CubeSurface(string Name, string Kind, Vector3D Normal, Vector3D[] Vertices);
     private sealed record CubeTarget(string Name, string Kind, Point Center, Geometry Geometry, Vector3D Direction);
 
-    private Rect CubeBounds => new(Math.Max(4, ActualWidth - 164), 8, 156, 174);
+    private Rect CubeBounds => new(Math.Max(4, ActualWidth - 164), 8, 156, 154);
+    private bool IsCubeFaceOn => Math.Max(Math.Abs(_cameraDirection.X),
+        Math.Max(Math.Abs(_cameraDirection.Y), Math.Abs(_cameraDirection.Z))) > 1 - 1e-8;
 
     /// <summary>Visible hit regions, used by the same geometry hit-test as pointer input.</summary>
     internal IReadOnlyList<ViewCubeTarget> GetViewCubeTargets() => BuildCubeTargets()
@@ -56,16 +60,22 @@ public sealed partial class ToolpathViewer
 
     private bool BeginViewCubeDrag(Point point)
     {
+        UpdateViewCubeHover(point);
         if (HitCube(point) is null) return false;
         _cubeDragging = true;
         _cubeDragDistance = 0;
         return true;
     }
 
-    private void UpdateViewCubeHover(Point point)
+    internal void UpdateViewCubeHover(Point point)
     {
+        // Keep the controls visible while crossing the transparent gaps between
+        // the cube and its arrows; blank space still uses normal viewport input.
+        var areaHovered = CubeBounds.Contains(point);
+        var wasHovered = _cubeAreaHovered;
+        _cubeAreaHovered = areaHovered;
         var hover = HitCube(point)?.Name;
-        if (_cubeHover == hover) return;
+        if (_cubeHover == hover && wasHovered == areaHovered) return;
         _cubeHover = hover;
         ToolTip = hover switch
         {
@@ -186,22 +196,24 @@ public sealed partial class ToolpathViewer
             targets.Add(new CubeTarget(name, "Control", new Point(rect.X + width / 2, rect.Y + height / 2),
                 new RectangleGeometry(rect, 5, 5), new Vector3D()));
         }
-        Button("HOME", 8, 7);
-        Button("ROTATE-LEFT", 92, 7);
-        Button("ROTATE-RIGHT", 122, 7);
-        // Adjacent-view arrows appear for an orthographic face, matching CAD view-cube behavior.
-        if (Math.Max(Math.Abs(_cameraDirection.X), Math.Max(Math.Abs(_cameraDirection.Y), Math.Abs(_cameraDirection.Z))) > 0.999)
+        if (_cubeAreaHovered) Button("HOME", 10, 7);
+        // Head-on faces expose two curved rotation arrows around the upper-right
+        // corner. Angled views and an inactive cube show no rotation controls.
+        if (_cubeAreaHovered && IsCubeFaceOn)
         {
-            Button("VIEW-LEFT", 3, 87, 22, 26);
-            Button("VIEW-RIGHT", 131, 87, 22, 26);
-            Button("VIEW-UP", 65, 46, 26, 18);
-            Button("VIEW-DOWN", 65, 137, 26, 23);
+            Button("ROTATE-LEFT", 96, 6, 34, 28);
+            Button("ROTATE-RIGHT", 126, 28, 28, 36);
+            Button("VIEW-LEFT", 20, 74, 22, 26);
+            Button("VIEW-RIGHT", 110, 74, 22, 26);
+            Button("VIEW-UP", 63, 33, 26, 18);
+            Button("VIEW-DOWN", 63, 123, 26, 20);
         }
         return targets;
     }
 
     private void DrawViewCube(DrawingContext dc)
     {
+        dc.PushOpacity(ViewCubeOpacity);
         var visibleFaces = CubeFaces.Where(face => Vector3D.DotProduct(face.Normal, _cameraDirection) > 0.00001).ToArray();
         foreach (var face in visibleFaces)
         {
@@ -226,12 +238,13 @@ public sealed partial class ToolpathViewer
             if (Vector3D.DotProduct(face.Normal, _cameraDirection) > 0.18)
                 DrawCubeLabel(dc, targets.Single(target => target.Name == face.Name));
         }
+        dc.Pop();
     }
 
     private Point ProjectCube(Vector3D vertex)
     {
         var p = Rotate(vertex.X, vertex.Y, vertex.Z);
-        return new Point(CubeBounds.X + 78 + p.X * 38, CubeBounds.Y + 100 + p.Y * 38);
+        return new Point(CubeBounds.X + 76 + p.X * 32, CubeBounds.Y + 87 + p.Y * 32);
     }
 
     private void DrawCubeLabel(DrawingContext dc, CubeTarget target)
@@ -281,17 +294,26 @@ public sealed partial class ToolpathViewer
         {
             var clockwise = target.Name == "ROTATE-RIGHT";
             var geometry = new StreamGeometry();
-            var sign = clockwise ? 1 : -1;
             using (var context = geometry.Open())
             {
-                context.BeginFigure(new Point(c.X, c.Y + 8), false, false);
-                context.ArcTo(new Point(c.X + sign * 8, c.Y), new Size(8, 8), 0, true,
-                    clockwise ? SweepDirection.Clockwise : SweepDirection.Counterclockwise, true, false);
+                if (clockwise)
+                {
+                    context.BeginFigure(new Point(c.X - 7, c.Y - 12), false, false);
+                    context.BezierTo(new Point(c.X, c.Y - 7), new Point(c.X + 3, c.Y),
+                        new Point(c.X + 2, c.Y + 8), true, false);
+                }
+                else
+                {
+                    context.BeginFigure(new Point(c.X + 13, c.Y + 8), false, false);
+                    context.BezierTo(new Point(c.X + 7, c.Y + 1), new Point(c.X - 1, c.Y - 2),
+                        new Point(c.X - 10, c.Y - 2), true, false);
+                }
             }
             geometry.Freeze();
-            dc.DrawGeometry(null, FrozenPen(iconBrush, 1.5), geometry);
-            dc.DrawGeometry(iconBrush, null, Polygon(new Point(c.X + sign * 8, c.Y + 2),
-                new Point(c.X + sign * 4, c.Y - 4), new Point(c.X + sign * 11, c.Y - 4)));
+            dc.DrawGeometry(null, FrozenPen(iconBrush, 3), geometry);
+            dc.DrawGeometry(iconBrush, null, clockwise
+                ? Polygon(new Point(c.X + 2, c.Y + 14), new Point(c.X - 4, c.Y + 6), new Point(c.X + 8, c.Y + 6))
+                : Polygon(new Point(c.X - 15, c.Y - 2), new Point(c.X - 7, c.Y - 8), new Point(c.X - 7, c.Y + 4)));
         }
         else
         {

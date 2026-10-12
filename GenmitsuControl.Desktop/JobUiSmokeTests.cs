@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
@@ -263,8 +264,47 @@ public partial class MainWindow
             && cubeRegions.Count(name => name.StartsWith("Edge:")) == 12
             && cubeRegions.Count(name => name.StartsWith("Corner:")) == 8,
             "all six faces, twelve edges and eight corners can be selected through the cube");
+        void HoverCube()
+        {
+            var face = JobViewer.GetViewCubeTargets().First(target => target.Kind == "Face");
+            JobViewer.UpdateViewCubeHover(face.Center);
+        }
+        string[] CubeControls() => JobViewer.GetViewCubeTargets().Where(target => target.Kind == "Control")
+            .Select(target => target.Name).OrderBy(name => name).ToArray();
+        string[] headOnControls = { "HOME", "ROTATE-LEFT", "ROTATE-RIGHT", "VIEW-DOWN", "VIEW-LEFT", "VIEW-RIGHT", "VIEW-UP" };
+        foreach (var face in new[] { "FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM" })
+        {
+            JobViewer.SetView(face);
+            JobViewer.UpdateViewCubeHover(new Point(-1, -1));
+            Assert(CubeControls().Length == 0 && Math.Abs(JobViewer.ViewCubeOpacity - 0.45) < 1e-9,
+                face + " hides floating controls and fades the cube while the pointer is away");
+            HoverCube();
+            Assert(CubeControls().SequenceEqual(headOnControls) && Math.Abs(JobViewer.ViewCubeOpacity - 1) < 1e-9,
+                face + " reveals Home, rotation and adjacent-face controls on hover");
+            var rotations = JobViewer.GetViewCubeTargets().Where(target => target.Name.StartsWith("ROTATE-"))
+                .Select(target => target.Center).ToArray();
+            JobViewer.UpdateViewCubeHover(new Point((rotations[0].X + rotations[1].X) / 2,
+                (rotations[0].Y + rotations[1].Y) / 2));
+            Assert(CubeControls().SequenceEqual(headOnControls),
+                face + " keeps controls available while crossing the gap between rotation arrows");
+        }
+        foreach (var oblique in new[] { "RIGHT-FRONT", "RIGHT-TOP", "RIGHT-FRONT-TOP", "LEFT-BACK-BOTTOM" })
+        {
+            JobViewer.SetView(oblique);
+            HoverCube();
+            Assert(CubeControls().SequenceEqual(new[] { "HOME" }),
+                oblique + " exposes only Home and hides face-only rotation controls");
+        }
+        JobViewer.SetView("FRONT");
+        JobViewer.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(JobViewer)!,
+            Environment.TickCount, Key.Right) { RoutedEvent = Keyboard.KeyDownEvent });
+        HoverCube();
+        Assert(Math.Abs(Vector3D.DotProduct(JobViewer.CameraDirection, new Vector3D(0, -1, 0)) - Math.Cos(Math.PI / 12)) < 1e-9
+            && CubeControls().SequenceEqual(new[] { "HOME" }),
+            "a fifteen-degree orbit hides rotation and adjacent-face controls while preserving Home");
         void CubeControl(string name)
         {
+            HoverCube();
             var target = JobViewer.GetViewCubeTargets().Single(target => target.Name == name);
             Assert(JobViewer.ActivateViewCube(target.Center), name + " responds to its cube control");
         }
@@ -275,6 +315,7 @@ public partial class MainWindow
         Assert((JobViewer.CameraDirection - directionBeforeRoll).Length < 1e-9
             && Math.Abs(Vector3D.DotProduct(upBeforeRoll, JobViewer.CameraUp)) < 1e-9,
             "cube rotation rolls the current view by ninety degrees");
+        Assert(CubeControls().SequenceEqual(headOnControls), "a rolled head-on face retains its rotation controls");
         CubeControl("ROTATE-LEFT");
         Assert((JobViewer.CameraUp - upBeforeRoll).Length < 1e-9, "opposite cube rotation restores orientation");
         CubeControl("VIEW-RIGHT");
@@ -283,7 +324,30 @@ public partial class MainWindow
         CubeControl("HOME");
         var home = new Vector3D(1, -1, 1); home.Normalize();
         Assert((JobViewer.CameraDirection - home).Length < 1e-9, "cube Home restores the isometric view");
+        HoverCube();
+        Assert(CubeControls().SequenceEqual(new[] { "HOME" }), "isometric Home hides the face-only rotation controls");
         Capture("MillBeam-job-view-cube.png");
+        Capture("MillBeam-job-cube-isometric-active.png");
+        JobViewer.SetView("FRONT");
+        HoverCube();
+        var frontCenter = JobViewer.GetViewCubeTargets().Single(target => target.Name == "FRONT").Center;
+        var cubeHome = JobViewer.GetViewCubeTargets().Single(target => target.Name == "HOME").Center;
+        JobViewer.UpdateViewCubeHover(cubeHome);
+        var activeCubePixels = ViewerPixels();
+        Capture("MillBeam-job-cube-front-active.png");
+        JobViewer.UpdateViewCubeHover(new Point(-1, -1));
+        var idleCubePixels = ViewerPixels();
+        // Sample inside the face, clear of its centered label and the floating controls.
+        // This verifies the face itself fades, beyond the visible controls disappearing.
+        int cubeSample = ((int)Math.Round(frontCenter.Y + 16) * (int)Math.Ceiling(JobViewer.ActualWidth)
+            + (int)Math.Round(frontCenter.X + 14)) * 4;
+        int fadeDifference = Enumerable.Range(0, 3).Sum(channel => Math.Abs(activeCubePixels[cubeSample + channel]
+            - idleCubePixels[cubeSample + channel]));
+        Assert(fadeDifference >= 5 && !activeCubePixels.SequenceEqual(idleCubePixels),
+            "leaving the cube visibly fades the rendered face and hides the floating controls");
+        Capture("MillBeam-job-cube-front-idle.png");
+        Assert(!JobViewer.ActivateViewCube(cubeHome), "hidden Home controls cannot be clicked outside hover");
+        JobViewer.SetView("ISO");
         Click(UnitsButton);
         Assert(JobViewer.DisplayInches, "display-unit changes reach the 3D viewer");
         Click(UnitsButton);

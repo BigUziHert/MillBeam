@@ -1,3 +1,15 @@
+G-code workspace revision 4 - cube hover and rotation (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v4/MillBeam.exe
+Release publish succeeded with zero warnings/errors. The packaged job UI
+suite passed 1781 checks. All six head-on faces reveal rotation controls on
+hover; angled views hide them. Controls remain usable across transparent
+gaps. The cube fades to 45% opacity off-hover and is approximately 16%
+smaller. Rotation arrows curve above/right around the upper-right corner.
+Rendered front active/idle and isometric screenshots were inspected.
+
+Previous revision's validation follows; controller code unchanged.
+--------------------------------------------------------------------------
 G-code workspace revision 3 - cube appearance (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v3/MillBeam.exe
