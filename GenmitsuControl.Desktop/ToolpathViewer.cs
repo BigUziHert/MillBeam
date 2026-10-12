@@ -10,9 +10,10 @@ namespace GenmitsuControl.Desktop;
 /// An orthographic 3D toolpath viewport. All model positions are millimetres, in work
 /// coordinates. This shows commanded motion, not simulated material removal.
 /// </summary>
-public sealed class ToolpathViewer : FrameworkElement
+public sealed partial class ToolpathViewer : FrameworkElement
 {
-    private const int MaximumDrawnSegments = 200_000;
+    private const int MaximumDrawnSegments = 500_000;
+    private const string ViewportHelp = "Drag to orbit · Mouse wheel to zoom · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
     private static readonly Brush BackgroundBrush = Brush("#F3F9FF");
     private static readonly Brush InkBrush = Brush("#193853");
     private static readonly Brush MutedBrush = Brush("#6C859A");
@@ -20,7 +21,6 @@ public sealed class ToolpathViewer : FrameworkElement
     private static readonly Brush RapidBrush = Brush("#A5B8C7");
     private static readonly Brush PreviewBrush = Brush("#F5A623");
     private static readonly Brush LiveBrush = Brush("#125CD8");
-    private static readonly Brush[] AxisBrushes = { Brush("#CE626C"), Brush("#3E9F7C"), Brush("#5584CC") };
     private static readonly Pen GridPen = Pen("#DCE7EF", 0.7);
     private static readonly Pen ZeroGridPen = Pen("#C3D5E2", 1);
     private static readonly Pen CutPen = FrozenPen(CutBrush, 1.6);
@@ -51,9 +51,6 @@ public sealed class ToolpathViewer : FrameworkElement
     private AxisPosition _center = new(0, 0, 0);
     private AxisPosition? _toolPosition;
     private AxisPosition? _previewPosition;
-    private double[] _cumulativeLengths = Array.Empty<double>();
-    private double _azimuth = -Math.PI / 4;
-    private double _elevation = Math.PI / 5;
     private double _zoom = 1;
     private double _scale = 1;
     private double _fitScale = 1;
@@ -73,7 +70,7 @@ public sealed class ToolpathViewer : FrameworkElement
         Cursor = Cursors.Hand;
         MinWidth = 120;
         MinHeight = 150;
-        ToolTip = "Drag to orbit · Mouse wheel to zoom · Right or middle drag to pan · Double-click to fit";
+        ToolTip = ViewportHelp;
     }
 
     public void SetProgram(GCodeProgram? program)
@@ -81,30 +78,13 @@ public sealed class ToolpathViewer : FrameworkElement
         _program = program;
         _toolPosition = null;
         _previewPosition = null;
-        _cumulativeLengths = new double[(program?.Segments.Count ?? 0) + 1];
-        if (program is not null)
-        {
-            for (int index = 0; index < program.Segments.Count; index++)
-            {
-                var segment = program.Segments[index];
-                var x = segment.End.X - segment.Start.X;
-                var y = segment.End.Y - segment.Start.Y;
-                var z = segment.End.Z - segment.Start.Z;
-                _cumulativeLengths[index + 1] = _cumulativeLengths[index] + Math.Sqrt(x * x + y * y + z * z);
-            }
-        }
         SetProgress(0);
         Fit();
     }
 
     public void SetView(string view)
     {
-        switch (view.ToUpperInvariant())
-        {
-            case "TOP": _azimuth = 0; _elevation = Math.PI / 2; break;
-            case "FRONT": _azimuth = 0; _elevation = 0; break;
-            default: _azimuth = -Math.PI / 4; _elevation = Math.PI / 5; break;
-        }
+        SetCameraDirection(ViewDirection(view));
         Fit();
     }
 
@@ -120,7 +100,7 @@ public sealed class ToolpathViewer : FrameworkElement
         InvalidateGeometry();
     }
 
-    /// <summary>Places the preview marker by travelled path length, not predicted machine time.</summary>
+    /// <summary>Places the preview marker on the estimated timeline, including feed rates and dwells.</summary>
     public void SetProgress(double fraction)
     {
         if (_program is null || _program.Segments.Count == 0)
@@ -131,17 +111,7 @@ public sealed class ToolpathViewer : FrameworkElement
         }
 
         fraction = double.IsFinite(fraction) ? Math.Clamp(fraction, 0, 1) : 0;
-        var distance = fraction * _cumulativeLengths[^1];
-        var index = Array.BinarySearch(_cumulativeLengths, distance);
-        if (index < 0) index = ~index - 1;
-        index = Math.Clamp(index, 0, _program.Segments.Count - 1);
-        var segment = _program.Segments[index];
-        var length = _cumulativeLengths[index + 1] - _cumulativeLengths[index];
-        var t = length > 0 ? Math.Clamp((distance - _cumulativeLengths[index]) / length, 0, 1) : 0;
-        _previewPosition = new AxisPosition(
-            segment.Start.X + (segment.End.X - segment.Start.X) * t,
-            segment.Start.Y + (segment.End.Y - segment.Start.Y) * t,
-            segment.Start.Z + (segment.End.Z - segment.Start.Z) * t);
+        _previewPosition = _program.GetPreviewPosition(TimeSpan.FromSeconds(_program.EstimatedDuration.TotalSeconds * fraction));
         InvalidateVisual();
     }
 
@@ -182,7 +152,7 @@ public sealed class ToolpathViewer : FrameworkElement
             DrawEmptyState(dc);
         }
 
-        DrawOrientation(dc);
+        DrawViewCube(dc);
         DrawText(dc, $"Work coordinates · {(DisplayInches ? "in" : "mm")}", 12, 16, 13, MutedBrush);
         if (_segmentStride > 1 && _program is { HasMotion: true })
             DrawText(dc, $"Large-file preview · every {_segmentStride}th move shown", 11, 16, ActualHeight - 27, MutedBrush);
@@ -300,26 +270,6 @@ public sealed class ToolpathViewer : FrameworkElement
         dc.DrawText(detail, new Point(center.X - detail.Width / 2, center.Y + 18));
     }
 
-    private void DrawOrientation(DrawingContext dc)
-    {
-        var origin = new Point(ActualWidth - 49, ActualHeight - 49);
-        var vectors = new[] { Rotate(27, 0, 0), Rotate(0, 27, 0), Rotate(0, 0, 27) };
-        var labels = new[] { "X", "Y", "Z" };
-        dc.DrawEllipse(Brushes.White, null, origin, 37, 37);
-        for (int i = 0; i < vectors.Length; i++)
-        {
-            var endpoint = new Point(origin.X + vectors[i].X, origin.Y + vectors[i].Y);
-            if ((endpoint - origin).Length < 3)
-            {
-                dc.DrawEllipse(AxisBrushes[i], null, origin, 3, 3);
-                continue;
-            }
-            dc.DrawLine(FrozenPen(AxisBrushes[i], 1.8), origin, endpoint);
-            var label = MeasureText(labels[i], 10, AxisBrushes[i]);
-            dc.DrawText(label, new Point(endpoint.X - label.Width / 2, endpoint.Y - label.Height / 2));
-        }
-    }
-
     private Point Project(AxisPosition position)
     {
         var p = Rotate(position.X - _center.X, position.Y - _center.Y, position.Z - _center.Z);
@@ -328,9 +278,8 @@ public sealed class ToolpathViewer : FrameworkElement
 
     private Point Rotate(double x, double y, double z)
     {
-        var horizontal = x * Math.Cos(_azimuth) - y * Math.Sin(_azimuth);
-        var depth = x * Math.Sin(_azimuth) + y * Math.Cos(_azimuth);
-        return new Point(horizontal, -depth * Math.Sin(_elevation) - z * Math.Cos(_elevation));
+        return new Point(x * _cameraRight.X + y * _cameraRight.Y + z * _cameraRight.Z,
+            -(x * _cameraUp.X + y * _cameraUp.Y + z * _cameraUp.Z));
     }
 
     protected override void OnMouseDown(MouseButtonEventArgs e)
@@ -338,6 +287,14 @@ public sealed class ToolpathViewer : FrameworkElement
         base.OnMouseDown(e);
         if (e.ChangedButton is not (MouseButton.Left or MouseButton.Middle or MouseButton.Right)) return;
         Focus();
+        if (e.ChangedButton == MouseButton.Left && BeginViewCubeDrag(e.GetPosition(this)))
+        {
+            _dragStart = e.GetPosition(this);
+            _panning = false;
+            CaptureMouse();
+            e.Handled = true;
+            return;
+        }
         if (e.ClickCount == 2 && e.ChangedButton == MouseButton.Left)
         {
             Fit();
@@ -354,16 +311,22 @@ public sealed class ToolpathViewer : FrameworkElement
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (_dragStart is not Point previous || !IsMouseCaptured) return;
         var current = e.GetPosition(this);
+        if (_dragStart is not Point previous || !IsMouseCaptured)
+        {
+            UpdateViewCubeHover(current);
+            return;
+        }
         var delta = current - previous;
         _dragStart = current;
-        if (_panning) _pan += delta;
-        else
+        if (_cubeDragging)
         {
-            _azimuth += delta.X * 0.009;
-            _elevation = Math.Clamp(_elevation + delta.Y * 0.009, -Math.PI / 2, Math.PI / 2);
+            _cubeDragDistance += delta.Length;
+            if (_cubeDragDistance <= 4) return;
+            _cubeHover = null;
         }
+        if (_panning) _pan += delta;
+        else OrbitCamera(delta.X * 0.009, delta.Y * 0.009);
         InvalidateGeometry();
         e.Handled = true;
     }
@@ -372,6 +335,7 @@ public sealed class ToolpathViewer : FrameworkElement
     {
         base.OnMouseUp(e);
         if (_dragStart is null) return;
+        if (_cubeDragging && _cubeDragDistance <= 4) ActivateViewCube(e.GetPosition(this));
         ReleaseMouseCapture();
         e.Handled = true;
     }
@@ -380,7 +344,32 @@ public sealed class ToolpathViewer : FrameworkElement
     {
         base.OnLostMouseCapture(e);
         _dragStart = null;
+        _cubeDragging = false;
+        UpdateViewCubeHover(e.GetPosition(this));
         Cursor = Cursors.Hand;
+    }
+
+    protected override void OnMouseLeave(MouseEventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (!IsMouseCaptured) UpdateViewCubeHover(new Point(-1, -1));
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        switch (e.Key)
+        {
+            case Key.Home: SetView("ISO"); break;
+            case Key.F: Fit(); break;
+            case Key.Left: OrbitCamera(-Math.PI / 12, 0); break;
+            case Key.Right: OrbitCamera(Math.PI / 12, 0); break;
+            case Key.Up: OrbitCamera(0, Math.PI / 12); break;
+            case Key.Down: OrbitCamera(0, -Math.PI / 12); break;
+            default: return;
+        }
+        InvalidateGeometry();
+        e.Handled = true;
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)

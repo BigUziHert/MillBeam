@@ -16,6 +16,10 @@ public partial class MainWindow
     private GCodeProgram? _runProgram;
     private GCodeProgram? _displayedRunProgram;
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+    private readonly Stopwatch _previewClock = new();
+    private static readonly double[] PreviewSpeeds = { .25, .5, 1, 2, 4, 8, 16, 32 };
+    private static readonly string[] PreviewSpeedLabels = { "1/4x", "1/2x", "1x", "2x", "4x", "8x", "16x", "32x" };
+    private int _previewSpeedIndex = 2;
     private readonly Stopwatch _jobClock = new();
     private bool _importing, _jobControlPending, _jobWasActive;
     private string? _jobImportError, _confirmedSetup;
@@ -25,10 +29,9 @@ public partial class MainWindow
     {
         _previewTimer.Tick += (_, _) =>
         {
-            // A visual scrub through the entire path, deliberately independent of
-            // physical feed timing. This timer never talks to the controller.
-            PreviewSlider.Value = Math.Min(1, PreviewSlider.Value + 1d / 600);
-            if (PreviewSlider.Value >= 1) StopPreview();
+            var elapsed = _previewClock.Elapsed;
+            _previewClock.Restart();
+            AdvancePreview(elapsed);
         };
     }
 
@@ -65,6 +68,7 @@ public partial class MainWindow
         _jobImportError = null;
         _localError = null;
         StopPreview();
+        _previewSpeedIndex = 2;
         _program = _runProgram = _displayedRunProgram = null;
         _jobClock.Reset();
         WorkZeroCheck.IsChecked = false;
@@ -217,6 +221,7 @@ public partial class MainWindow
         PauseJobButton.Content = job?.CanResume == true ? "Resume" : job?.State == GCodeJobState.Pausing ? "Pausing…" : "Pause";
         StopJobButton.IsEnabled = active && s?.Connected == true;
         PreviewPlayButton.IsEnabled = PreviewSlider.IsEnabled = _program is not null && !active && !_importing;
+        RenderPreviewControls();
         JobViewer.DisplayInches = _displayInches;
         if (active) JobViewer.SetToolPosition(s?.WorkPosition);
         JobFileName.Text = _program?.Name ?? "No file loaded";
@@ -226,10 +231,10 @@ public partial class MainWindow
         {
             double unit = _displayInches ? 25.4 : 1;
             string bounds = string.Create(CultureInfo.CurrentCulture, $"{(p.Max.X - p.Min.X) / unit:0.##} × {(p.Max.Y - p.Min.Y) / unit:0.##} × {(p.Max.Z - p.Min.Z) / unit:0.##} {UnitSymbol}");
-            JobDetails.Text = $"Path bounds: {bounds}\nEstimated: {Duration(p.EstimatedDuration)}\nUnits: {(p.UsesInches ? "includes inches (G20)" : "millimeters (G21)")}\nEstimate excludes acceleration; rapid moves assume 1,000 mm/min.";
-            PreviewCaption.Text = p.RequiresStartPosition
-                ? "Preview starts at assumed 0,0,0; actual start is applied before running."
-                : "Drag to orbit · Scroll to zoom · Right-drag to pan";
+            JobDetails.Text = $"Path bounds: {bounds}\nEstimated: {Duration(p.EstimatedDuration)}\nUnits: {(p.UsesInches ? "includes inches (G20)" : "millimeters (G21)")}"
+                + (p.ToolNumber is int tool ? $"\nTool: T{tool}" : "")
+                + "\nEstimate excludes acceleration; rapid moves assume 1,000 mm/min."
+                + (p.RequiresStartPosition ? "\nOffline preview assumes a 0,0,0 start. Actual work position is applied before running." : "");
         }
         else JobDetails.Text = "Import a file to inspect its toolpath.";
         JobStateText.Text = _importing ? "Reading file…" : _jobImportError is not null ? "Import failed" : thisJob
@@ -259,28 +264,92 @@ public partial class MainWindow
     private static string Duration(TimeSpan value) => value.TotalHours >= 1
         ? $"{(int)value.TotalHours}:{value.Minutes:00}:{value.Seconds:00}" : $"{(int)value.TotalMinutes:00}:{value.Seconds:00}";
 
-    private void View_Click(object sender, RoutedEventArgs e) => JobViewer.SetView((string)((Button)sender).Tag);
-    private void FitView_Click(object sender, RoutedEventArgs e) => JobViewer.Fit();
-    private void Rapids_Changed(object sender, RoutedEventArgs e)
-    { if (JobViewer is not null) JobViewer.ShowRapids = RapidsCheck.IsChecked == true; }
     private void PreviewSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (JobViewer is null || _controller?.Job.IsActive == true) return;
+        if (_previewTimer.IsEnabled) _previewClock.Restart();
         JobViewer.SetToolPosition(null);
         JobViewer.SetProgress(e.NewValue);
+        if (PreviewSlider is not null) UpdatePreviewPositionTip();
     }
     private void PreviewPlay_Click(object sender, RoutedEventArgs e)
     {
         if (_program is null || _controller?.Job.IsActive == true) return;
         if (_previewTimer.IsEnabled) { StopPreview(); return; }
         if (PreviewSlider.Value >= 1) PreviewSlider.Value = 0;
+        _previewClock.Restart();
         _previewTimer.Start();
-        PreviewPlayButton.Content = "Ⅱ Preview";
+        PreviewPlayButton.Content = "Ⅱ";
+        System.Windows.Automation.AutomationProperties.SetName(PreviewPlayButton, "Pause toolpath preview");
     }
     private void StopPreview()
     {
         _previewTimer.Stop();
-        if (PreviewPlayButton is not null) PreviewPlayButton.Content = "▶ Preview";
+        _previewClock.Reset();
+        if (PreviewPlayButton is not null)
+        {
+            PreviewPlayButton.Content = "▶";
+            System.Windows.Automation.AutomationProperties.SetName(PreviewPlayButton, "Play toolpath preview");
+        }
+    }
+
+    private void AdvancePreview(TimeSpan elapsed)
+    {
+        if (_program is null || _controller?.Job.IsActive == true) { StopPreview(); return; }
+        // Use measured elapsed time, so a busy render does not slow the timeline.
+        // Only the preview marker changes; machine feeds and the estimate stay fixed.
+        var duration = _program.EstimatedDuration.TotalSeconds;
+        PreviewSlider.Value = duration <= 0 ? 1 : Math.Min(1,
+            PreviewSlider.Value + Math.Max(0, elapsed.TotalSeconds) * PreviewSpeeds[_previewSpeedIndex] / duration);
+        if (PreviewSlider.Value >= 1) StopPreview();
+    }
+
+    private void PreviewSlower_Click(object sender, RoutedEventArgs e) => ChangePreviewSpeed(-1);
+    private void PreviewFaster_Click(object sender, RoutedEventArgs e) => ChangePreviewSpeed(1);
+    private void ChangePreviewSpeed(int change)
+    {
+        if (!PreviewSlider.IsEnabled) return;
+        if (_previewTimer.IsEnabled)
+        {
+            var elapsed = _previewClock.Elapsed;
+            _previewClock.Restart();
+            AdvancePreview(elapsed);
+        }
+        _previewSpeedIndex = Math.Clamp(_previewSpeedIndex + change, 0, PreviewSpeeds.Length - 1);
+        RenderPreviewControls();
+    }
+
+    private void PreviewStart_Click(object sender, RoutedEventArgs e)
+    {
+        if (PreviewSlider.IsEnabled) PreviewSlider.Value = 0;
+    }
+    private void PreviewEnd_Click(object sender, RoutedEventArgs e)
+    {
+        if (!PreviewSlider.IsEnabled) return;
+        PreviewSlider.Value = 1;
+        StopPreview();
+    }
+
+    private void RenderPreviewControls()
+    {
+        bool enabled = PreviewSlider.IsEnabled;
+        PreviewSlowerButton.IsEnabled = enabled && _previewSpeedIndex > 0;
+        PreviewFasterButton.IsEnabled = enabled && _previewSpeedIndex < PreviewSpeeds.Length - 1;
+        PreviewStartButton.IsEnabled = PreviewEndButton.IsEnabled = enabled;
+        PreviewSpeedText.Text = PreviewSpeedLabels[_previewSpeedIndex];
+        PreviewTimeText.Text = _program is null ? "Est. —" : "Est. " + FriendlyDuration(_program.EstimatedDuration);
+        UpdatePreviewPositionTip();
+    }
+
+    private void UpdatePreviewPositionTip() => PreviewSlider.ToolTip = _program is null ? "Toolpath preview position"
+        : $"{Duration(TimeSpan.FromSeconds(_program.EstimatedDuration.TotalSeconds * PreviewSlider.Value))} / {Duration(_program.EstimatedDuration)}";
+
+    private static string FriendlyDuration(TimeSpan value)
+    {
+        var seconds = Math.Max(1L, (long)Math.Ceiling(value.TotalSeconds));
+        var minutes = (seconds + 59) / 60;
+        return seconds >= 3600 ? $"{minutes / 60}h {minutes % 60:0}m"
+            : seconds >= 60 ? $"{seconds / 60}m {seconds % 60:00}s" : $"{seconds}s";
     }
     private void Console_ExpandedChanged(object sender, RoutedEventArgs e)
     { if (IsLoaded) Dispatcher.BeginInvoke(new Action(FitLayout)); }

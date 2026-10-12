@@ -32,6 +32,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private bool _held;
     private string _motionState = "Run";
     private int _motionMode;
+    private int _toolNumber;
     private double _programFeed;
     private double _spindle;
     private bool _spindleOn;
@@ -140,7 +141,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         }
         if (command == "$G")
         {
-            lines.Add($"[GC:G{_motionMode} G54 {(_inches ? "G20" : "G21")} {(_incremental ? "G91" : "G90")} G94 {(_spindleOn ? "M3" : "M5")} M9 T0 F{Number(_programFeed / (_inches ? 25.4 : 1))} S{Number(_spindle)}]");
+            lines.Add($"[GC:G{_motionMode} G54 {(_inches ? "G20" : "G21")} {(_incremental ? "G91" : "G90")} G94 {(_spindleOn ? "M3" : "M5")} M9 T{_toolNumber} F{Number(_programFeed / (_inches ? 25.4 : 1))} S{Number(_spindle)}]");
             lines.Add("ok");
             return;
         }
@@ -269,9 +270,11 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         {
             'G' => w.Value is not (0 or 1 or 2 or 3 or 4 or 17 or 20 or 21 or 40 or 49 or 54 or 80 or 90 or 91 or 94),
             'M' => w.Value is not (2 or 3 or 4 or 5 or 8 or 9 or 30),
+            'T' => w.Value < 0 || w.Value > 255 || w.Value != Math.Truncate(w.Value),
             'X' or 'Y' or 'Z' or 'I' or 'J' or 'R' or 'P' or 'F' or 'S' or 'N' => false,
             _ => true
         })) return false;
+        if (values.Count(w => w.Letter == 'T') > 1) { lines.Add("error:25"); return true; }
         foreach (var word in values.Where(w => w.Letter == 'G'))
         {
             if (word.Value is 0 or 1 or 2 or 3 or 80) _motionMode = (int)word.Value;
@@ -283,6 +286,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         {
             if (word.Letter == 'F') _programFeed = word.Value * scale;
             if (word.Letter == 'S') _spindle = word.Value;
+            // GRBL records T as metadata. It does not move the machine or perform a tool change.
+            if (word.Letter == 'T') _toolNumber = (int)word.Value;
             if (word.Letter == 'M' && word.Value is 3 or 4) _spindleOn = true;
             if (word.Letter == 'M' && word.Value is 2 or 5 or 30) _spindleOn = false;
         }
@@ -389,6 +394,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         _inches = false;
         _incremental = false;
         _motionMode = 0;
+        _toolNumber = 0;
         _programFeed = _spindle = 0;
         _spindleOn = false;
         _state = wasMoving || _state == "Alarm" ? "Alarm" : "Idle";

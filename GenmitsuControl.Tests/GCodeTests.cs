@@ -10,6 +10,9 @@ internal static class GCodeTests
         InchAndIncrementalCoordinates();
         ArcsAndHelices();
         DurationAndStartingPosition();
+        FeedTimedPreviewWithDwells();
+        SingleToolCamFiles();
+        LargeCamFiles();
         RejectUnsupportedAndMalformedFiles();
         ValidateLimitsAndImmutability();
         return Task.CompletedTask;
@@ -92,6 +95,7 @@ internal static class GCodeTests
         [
             "G53G0X10", "G55", "G10L20P1X0", "G92X0", "G43.1Z1", "G18", "G19", "G93", "G90.1", "G28", "G81X1Y1Z-2R1",
             "T1M6", "M0", "M1", "M7", "$H", "$J=G91X1F100", "#1=20", "G1X[1+2]", "G1X1*27", "/G1X1", "G1A10", "G2X1Y1K1",
+            "T-1", "T256", "T1.5", "T1T1", "T1\nT2", "G0X1\nT1",
             "G1X1X2F100", "G90G91", "G0G1X1F100", "M3M5S100", "G20G21", "G1X1F0", "F-1", "S-1", "M3", "M4",
             "G1X1", "G1X1FNaN", "G1X1e3F100", "G1X1.2.3F100", "G1XF100", "(unclosed", "(nested(comment))", ")",
             "G4", "G4P-1", "G4P86401", "G4P1G1X1F100", "P1", "G0I1", "G2X1Y1F100", "G2",
@@ -124,7 +128,68 @@ internal static class GCodeTests
         try { Parse(new string(' ', GCodeParser.MaximumFileCharacters + 1)); throw new Exception("Oversized file accepted."); }
         catch (FormatException) { }
         // Large-radius circles have enough subdivisions to trigger the geometry cap well below the source-line limit.
-        Reject("G21G90\nG0X100000Y0\n" + string.Concat(Enumerable.Repeat("G3I-100000F100\n", 100)), 70, new(0, 0, 0), requireExactLine: false);
+        Reject("G21G90\nG0X100000Y0\n" + string.Concat(Enumerable.Repeat("G3I-100000F100\n", 300)), 70, new(0, 0, 0), requireExactLine: false);
+    }
+
+    private static void FeedTimedPreviewWithDwells()
+    {
+        // Two equal-length cuts must take different times; a dwell must keep the marker stationary.
+        var program = Parse("G21G90\nG0X10\nG1X20F60\nG4P120\nG1X30F120\nG4P30", new(0, 0, 0));
+        Near(program.EstimatedDuration.TotalSeconds, 165.6, 0.000001);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(-1)), 0, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(.3)), 5, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(5.6)), 15, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(10.6)), 20, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(70.6)), 20, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(130.6)), 20, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(133.1)), 25, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(155.6)), 30, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.MaxValue), 30, 0, 0);
+
+        var helix = Parse("G21G90\nG3I-10Z4F600\nG4P10", new(10, 0, 0));
+        double arcSeconds = Math.Sqrt(400 * Math.PI * Math.PI + 16) / 10;
+        Position(helix.GetPreviewPosition(TimeSpan.FromSeconds(arcSeconds / 2)), -10, 0, 2);
+        Position(helix.GetPreviewPosition(TimeSpan.FromSeconds(arcSeconds + 5)), 10, 0, 4);
+        Position(helix.GetPreviewPosition(helix.EstimatedDuration), 10, 0, 4);
+
+        var inches = Parse("G20G91\nG1X1F1\nG21\nX25.4", new(0, 0, 0));
+        Position(inches.GetPreviewPosition(TimeSpan.FromSeconds(90)), 38.1, 0, 0);
+        var stationary = Parse("G21G90\nG0X7\nG4P0\nM5", new(7, 8, 9));
+        Position(stationary.GetPreviewPosition(TimeSpan.Zero), 7, 8, 9);
+        Position(stationary.GetPreviewPosition(TimeSpan.FromSeconds(1)), 7, 8, 9);
+        var dwellOnly = Parse("G4P2", new(7, 8, 9));
+        Position(dwellOnly.GetPreviewPosition(TimeSpan.FromSeconds(1)), 7, 8, 9);
+    }
+
+    private static void SingleToolCamFiles()
+    {
+        // Representative inch CAM header and modal contour from the reported Butterfly file.
+        const string source = "G90G94\nG17\nG20\nM9\nT1\nS18000M3\nG54\nM9\nG0X-0.852Y0.0659\nZ0.6\n" +
+            "G1Z0.2F70\nZ0.1125F35\nX-0.8517Y0.0668Z0.1078\nX-0.8509Y0.0693Z0.1038\n" +
+            "X-0.85Y0.0731Z0.1011\nX-0.8492Y0.0777Z0.1\nZ0.6\n";
+        var program = Parse(source);
+        Check(program.ToolNumber == 1 && program.UsesInches, "Single-tool CAM metadata was not retained.");
+        Check(program.Lines.Count == 17 && program.Lines[4] == new GCodeLine(5, "T1"), "Supported T metadata must remain in the transmitted file.");
+        Check(program.Segments.Count == 9 && program.EstimatedDuration > TimeSpan.Zero, "CAM moves or estimate missing.");
+        Position(program.Segments[^1].End, -.8492 * 25.4, .0777 * 25.4, .6 * 25.4);
+        Position(program.GetPreviewPosition(program.EstimatedDuration), -.8492 * 25.4, .0777 * 25.4, .6 * 25.4);
+        Check(Parse("T0\nG21G90\nG0X1\nT0").ToolNumber == 0, "Repeated same-tool metadata should be harmless.");
+        Check(Parse("T255\nG21G90\nG0X1").ToolNumber == 255, "Maximum GRBL tool number was rejected.");
+        Reject("T1\nG21G90\nG0X1\nT2", 4);
+        Reject("T1\nG21G90\nG0X1\nT1M6", 4);
+    }
+
+    private static void LargeCamFiles()
+    {
+        // Generated locally so the regression covers the 298k-line import without depending on a Desktop file.
+        const int moves = 300_000;
+        var source = "G21G91\nT1\nG1F60\n" + string.Concat(Enumerable.Repeat("X.001\n", moves));
+        var program = Parse(source, new(0, 0, 0));
+        Check(program.Lines.Count == moves + 3 && program.Segments.Count == moves, "Large CAM file was truncated or rejected.");
+        Near(program.EstimatedDuration.TotalSeconds, 300, .00001);
+        Position(program.GetPreviewPosition(TimeSpan.FromSeconds(150)), 150, 0, 0);
+        Position(program.GetPreviewPosition(TimeSpan.MaxValue), 300, 0, 0);
+        Check(program.Lines[^1].SourceLine == moves + 3, "Large file lost original source-line mapping.");
     }
 
     private static GCodeProgram Parse(string text, AxisPosition? start = null) => GCodeParser.Parse(text, "sample.nc", start);

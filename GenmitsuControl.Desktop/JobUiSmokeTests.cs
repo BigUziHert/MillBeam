@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
 using System.Windows.Threading;
 using GenmitsuControl.Core;
 
@@ -69,7 +70,8 @@ public partial class MainWindow
                 ClearDatumButton, WorkButton, HomeButton, JobViewer, ImportJobButton,
                 JobFileName, JobStateText, JobMessageText, WorkZeroCheck, StartJobButton,
                 PauseJobButton, StopJobButton, JobProgressBar, JobLineText, JobElapsedText,
-                PreviewSlider, PreviewPlayButton, RapidsCheck, ConsoleCard, StopButton, UpdatesButton
+                PreviewSlider, PreviewPlayButton, PreviewSlowerButton, PreviewFasterButton, PreviewSpeedText,
+                PreviewStartButton, PreviewEndButton, PreviewTimeText, ConsoleCard, StopButton, UpdatesButton
             };
             foreach (var control in controls)
             {
@@ -184,6 +186,8 @@ public partial class MainWindow
             "example import populates the file and toolpath");
         Assert(_controller is null && !StartJobButton.IsEnabled && PreviewSlider.IsEnabled,
             "offline import enables preview without connecting or enabling machine motion");
+        Assert(PreviewSpeedText.Text == "1x" && PreviewTimeText.Text == "Est. " + FriendlyDuration(_program!.EstimatedDuration),
+            "an imported file starts at 1x with its estimated job time visible");
         AssertLayout("loaded default workspace");
         Capture("MillBeam-job-loaded.png");
 
@@ -195,16 +199,91 @@ public partial class MainWindow
         await WaitUntil(() => PreviewSlider.Value > beforePlay, "preview playback advances its slider");
         Click(PreviewPlayButton);
         Assert(!_previewTimer.IsEnabled && _controller is null, "stopping preview playback leaves the application offline");
+        var estimate = _program!.EstimatedDuration;
+        Click(PreviewSlowerButton);
+        Click(PreviewSlowerButton);
+        Assert(PreviewSpeedText.Text == "1/4x" && !PreviewSlowerButton.IsEnabled, "preview starts its speed ladder at 1/4x");
+        for (int speed = 0; speed < PreviewSpeeds.Length; speed++)
+        {
+            PreviewSlider.Value = 0;
+            AdvancePreview(TimeSpan.FromSeconds(1));
+            Assert(Math.Abs(PreviewSlider.Value - PreviewSpeeds[speed] / estimate.TotalSeconds) < 1e-9,
+                PreviewSpeedLabels[speed] + " advances by programmed time rather than path length or timer count");
+            Assert(PreviewSpeedText.Text == PreviewSpeedLabels[speed] && _program.EstimatedDuration == estimate,
+                PreviewSpeedLabels[speed] + " is displayed without changing the job estimate");
+            if (speed < PreviewSpeeds.Length - 1) Click(PreviewFasterButton);
+        }
+        Assert(!PreviewFasterButton.IsEnabled, "preview speed cannot exceed 32x");
+        Click(PreviewStartButton);
+        Assert(PreviewSlider.Value == 0, "beginning control resets the preview position");
+        Click(PreviewPlayButton);
+        Click(PreviewEndButton);
+        Assert(PreviewSlider.Value == 1 && !_previewTimer.IsEnabled, "end control finishes and pauses preview playback");
+        Click(PreviewPlayButton);
+        Assert(PreviewSlider.Value == 0 && _previewTimer.IsEnabled, "play after the end restarts the preview");
+        Click(PreviewPlayButton);
+        AdvancePreview(estimate);
+        Assert(PreviewSlider.Value == 1 && !_previewTimer.IsEnabled && _controller is null,
+            "preview completion is clamped and never connects a controller");
+        Assert(FindName("RapidsCheck") is null && FindName("PreviewCaption") is null,
+            "the removed rapids toggle and origin caption are absent");
         foreach (var view in new[] { "Top", "Front", "Iso" })
         {
             var beforeView = ViewerPixels();
-            Click(Descendants<Button>(RootLayout).Single(button => Equals(button.Tag, view)));
+            JobViewer.SetView(view);
             Assert(!beforeView.SequenceEqual(ViewerPixels()), view + " changes the actual rendered projection");
         }
-        var withRapids = ViewerPixels();
-        RapidsCheck.IsChecked = false;
-        Assert(!JobViewer.ShowRapids && !withRapids.SequenceEqual(ViewerPixels()), "rapid visibility changes the rendered toolpath");
-        RapidsCheck.IsChecked = true;
+        var cubeRegions = new HashSet<string>();
+        foreach (var x in new[] { "LEFT", "RIGHT" })
+        foreach (var y in new[] { "FRONT", "BACK" })
+        foreach (var z in new[] { "BOTTOM", "TOP" })
+        {
+            var corner = $"{x}-{y}-{z}";
+            JobViewer.SetView(corner);
+            var regions = JobViewer.GetViewCubeTargets().Where(target => target.Kind != "Control").ToArray();
+            foreach (var region in regions)
+            {
+                JobViewer.SetView(corner);
+                Assert(JobViewer.ActivateViewCube(region.Center), region.Name + " responds to its visible cube hit region");
+                var expected = new Vector3D();
+                foreach (var part in region.Name.Split('-'))
+                    expected += part switch
+                    {
+                        "LEFT" => new Vector3D(-1, 0, 0), "RIGHT" => new Vector3D(1, 0, 0),
+                        "FRONT" => new Vector3D(0, -1, 0), "BACK" => new Vector3D(0, 1, 0),
+                        "BOTTOM" => new Vector3D(0, 0, -1), _ => new Vector3D(0, 0, 1)
+                    };
+                expected.Normalize();
+                Assert((JobViewer.CameraDirection - expected).Length < 1e-9,
+                    region.Name + " snaps to the specified face, edge or corner");
+                cubeRegions.Add(region.Kind + ":" + region.Name);
+            }
+        }
+        Assert(cubeRegions.Count(name => name.StartsWith("Face:")) == 6
+            && cubeRegions.Count(name => name.StartsWith("Edge:")) == 12
+            && cubeRegions.Count(name => name.StartsWith("Corner:")) == 8,
+            "all six faces, twelve edges and eight corners can be selected through the cube");
+        void CubeControl(string name)
+        {
+            var target = JobViewer.GetViewCubeTargets().Single(target => target.Name == name);
+            Assert(JobViewer.ActivateViewCube(target.Center), name + " responds to its cube control");
+        }
+        JobViewer.SetView("FRONT");
+        var upBeforeRoll = JobViewer.CameraUp;
+        var directionBeforeRoll = JobViewer.CameraDirection;
+        CubeControl("ROTATE-RIGHT");
+        Assert((JobViewer.CameraDirection - directionBeforeRoll).Length < 1e-9
+            && Math.Abs(Vector3D.DotProduct(upBeforeRoll, JobViewer.CameraUp)) < 1e-9,
+            "cube rotation rolls the current view by ninety degrees");
+        CubeControl("ROTATE-LEFT");
+        Assert((JobViewer.CameraUp - upBeforeRoll).Length < 1e-9, "opposite cube rotation restores orientation");
+        CubeControl("VIEW-RIGHT");
+        Assert(Math.Abs(Vector3D.DotProduct(JobViewer.CameraDirection, directionBeforeRoll)) < 1e-9,
+            "adjacent face arrow rotates to a perpendicular view");
+        CubeControl("HOME");
+        var home = new Vector3D(1, -1, 1); home.Normalize();
+        Assert((JobViewer.CameraDirection - home).Length < 1e-9, "cube Home restores the isometric view");
+        Capture("MillBeam-job-view-cube.png");
         Click(UnitsButton);
         Assert(JobViewer.DisplayInches, "display-unit changes reach the 3D viewer");
         Click(UnitsButton);
@@ -229,6 +308,7 @@ public partial class MainWindow
             "unsupported imports cannot run or leave the previous preview active");
         Capture("MillBeam-job-import-error.png");
         await Import(ExampleProgram(), "pocket-example.nc");
+        Assert(PreviewSpeedText.Text == "1x", "loading another file restores the default preview speed");
 
         PortPicker.SelectedItem = SimulatorPort;
         Assert(Equals(PortPicker.SelectedItem, SimulatorPort), "only the no-machine simulator port is selected");
@@ -250,6 +330,7 @@ public partial class MainWindow
             && !ClearDatumButton.IsEnabled && !HomeButton.IsEnabled && !WorkButton.IsEnabled,
             "job streaming disables competing jog, console, profile and datum commands");
         Assert(!ImportJobButton.IsEnabled && !DemoJobButton.IsEnabled && !PreviewSlider.IsEnabled
+            && !PreviewSlowerButton.IsEnabled && !PreviewFasterButton.IsEnabled && !PreviewStartButton.IsEnabled && !PreviewEndButton.IsEnabled
             && !StartJobButton.IsEnabled && StopJobButton.IsEnabled && StopButton.IsEnabled,
             "job streaming locks import and preview while preserving stop controls");
         AssertLayout("running workspace");

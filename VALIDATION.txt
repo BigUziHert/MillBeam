@@ -1,16 +1,16 @@
-G-code workspace branch - validation record (2026-10-12)
+G-code workspace revision 2 - validation record (2026-10-12)
 Branch: codex/gcode-workspace
 Platform: Windows x64; native WPF / .NET 8
 
 Release build and separate self-contained single-file package succeeded.
-Package: release/gcode-workspace/MillBeam.exe
+Package: release/gcode-workspace-v2/MillBeam.exe
 Controller regression runner: 78 passed, 0 failed, including new parser and
 job-streaming suites (arcs, units, invalid files, hold/resume, aborts, errors,
 late acknowledgements, connection loss, origin validation and completion).
 
 The exact packaged EXE passed scripts/ci-smoke.ps1:
 - Existing controller/UI regression: 274 checks.
-- G-code workspace UI: 1271 checks.
+- G-code workspace UI: 1610 checks.
 - Shutdown: 31 checks.
 - Update dialog: 51 checks.
 
@@ -20,7 +20,21 @@ fresh Idle completion, actual final coordinates, competing-command locks,
 setup confirmation, stable action positions, expanded console and small
 windows. Numeric field glyphs and card/grid bounds are checked for clipping.
 Loaded, paused, compact and completed screenshots were visually inspected.
-The CI smoke script now includes the G-code workspace test.
+The CI smoke script includes the G-code workspace test. Revision 2 also
+checks all six cube faces, twelve edges and eight corners via rendered
+hit regions; Home, roll and adjacent-view controls; all eight preview
+speeds from 1/4x through 32x; feed/dwell-based preview time; seek, replay,
+speed boundaries, import reset and unchanged programmed job duration.
+The final package reran the 1610-check job UI suite after hover-help edits.
+
+The supplied Butterfly V2.nc parses completely: 297889 commands and 297880
+preview segments, T1 metadata, estimated duration 01:34:16.295563. Its
+actual source stays outside the repository. Portable regressions cover
+its inch CAM header and a generated 300000-move file. Core tests also
+cover T0..255 validation, multiple-tool rejection and simulator readback.
+The supplied file was also imported through the final packaged app's file
+dialog, visually checked in isometric and Top views using the cube, and
+played/paused offline at 1x. No commands were sent to hardware.
 
 No physical serial port or CNC hardware was used. This verifies software
 behavior with fake/simulated transports, not physical machining performance,

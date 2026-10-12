@@ -6,10 +6,14 @@ namespace GenmitsuControl.Core;
 
 public sealed record GCodeLine(int SourceLine, string Command);
 public sealed record ToolpathSegment(AxisPosition Start, AxisPosition End, bool Rapid, int SourceLine);
+internal readonly record struct GCodePreviewInterval(double EndSeconds, AxisPosition Start, AxisPosition End);
 
 /// <summary>A validated GRBL program. All geometry is in millimetres; this is a toolpath, not a stock-removal simulation.</summary>
 public sealed class GCodeProgram
 {
+    private readonly GCodePreviewInterval[] _previewIntervals;
+    private readonly AxisPosition _startPosition;
+    private readonly AxisPosition _endPosition;
     public string Name { get; }
     public string SourceText { get; }
     public IReadOnlyList<GCodeLine> Lines { get; }
@@ -19,12 +23,15 @@ public sealed class GCodeProgram
     /// <summary>Constant-speed estimate, including dwell. Rapids assume 1000 mm/min; acceleration is not modeled.</summary>
     public TimeSpan EstimatedDuration { get; }
     public bool UsesInches { get; }
+    /// <summary>The optional single tool number declared by the file. GRBL tracks this value without changing tools.</summary>
+    public int? ToolNumber { get; }
     /// <summary>The import preview has an assumed initial origin; reparse with the actual work position before running.</summary>
     public bool RequiresStartPosition { get; }
     public bool HasMotion => Segments.Count > 0;
 
     internal GCodeProgram(string name, string sourceText, List<GCodeLine> lines, List<ToolpathSegment> segments,
-        AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition)
+        AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition,
+        int? toolNumber, List<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition)
     {
         Name = name;
         SourceText = sourceText;
@@ -35,6 +42,34 @@ public sealed class GCodeProgram
         EstimatedDuration = TimeSpan.FromSeconds(seconds);
         UsesInches = usesInches;
         RequiresStartPosition = requiresStartPosition;
+        ToolNumber = toolNumber;
+        _previewIntervals = previewIntervals.ToArray();
+        _startPosition = startPosition;
+        _endPosition = endPosition;
+    }
+
+    /// <summary>
+    /// Samples the estimated job timeline, honoring modal feed rates, rapid estimates and stationary dwells.
+    /// Times outside the job are clamped. Lookup is logarithmic even for large toolpaths.
+    /// </summary>
+    public AxisPosition GetPreviewPosition(TimeSpan elapsed)
+    {
+        if (elapsed <= TimeSpan.Zero) return _startPosition;
+        if (elapsed >= EstimatedDuration || _previewIntervals.Length == 0) return _endPosition;
+        double seconds = elapsed.TotalSeconds;
+        int low = 0, high = _previewIntervals.Length - 1;
+        while (low < high)
+        {
+            int middle = low + (high - low) / 2;
+            if (_previewIntervals[middle].EndSeconds < seconds) low = middle + 1;
+            else high = middle;
+        }
+        var interval = _previewIntervals[low];
+        double startSeconds = low == 0 ? 0 : _previewIntervals[low - 1].EndSeconds;
+        double progress = Math.Clamp((seconds - startSeconds) / (interval.EndSeconds - startSeconds), 0, 1);
+        return new AxisPosition(interval.Start.X + (interval.End.X - interval.Start.X) * progress,
+            interval.Start.Y + (interval.End.Y - interval.Start.Y) * progress,
+            interval.Start.Z + (interval.End.Z - interval.Start.Z) * progress);
     }
 }
 
@@ -45,8 +80,8 @@ public sealed class GCodeProgram
 public static class GCodeParser
 {
     public const int MaximumFileCharacters = 8 * 1024 * 1024;
-    public const int MaximumSourceLines = 100_000;
-    public const int MaximumSegments = 150_000;
+    public const int MaximumSourceLines = 500_000;
+    public const int MaximumSegments = 500_000;
     private const double MaximumCoordinate = 1_000_000;
     private const double RapidMillimetersPerMinute = 1000;
     private const double TwoPi = 2 * Math.PI;
@@ -62,10 +97,13 @@ public static class GCodeParser
 
         var lines = new List<GCodeLine>();
         var segments = new List<ToolpathSegment>();
+        var previewIntervals = new List<GCodePreviewInterval>();
         var position = startPosition ?? new AxisPosition(0, 0, 0);
+        var initialPosition = position;
         AxisPosition? minimum = null, maximum = null;
         bool? inches = null, absolute = null;
         int? motion = null;
+        int? selectedTool = null;
         double? feed = null;
         bool speedSet = false, usedInches = false, ended = false, requiresStart = false;
         bool knownX = startPosition is not null, knownY = knownX;
@@ -78,7 +116,17 @@ public static class GCodeParser
             maximum = maximum is null ? p : new(Math.Max(maximum.X, p.X), Math.Max(maximum.Y, p.Y), Math.Max(maximum.Z, p.Z));
         }
 
-        void AddSegment(AxisPosition end, bool rapid)
+        void AddTime(AxisPosition start, AxisPosition end, double duration)
+        {
+            if (duration <= 0) return;
+            double endSeconds = seconds + duration;
+            // Sub-resolution moves must not create a zero-width interval after a long dwell.
+            if (endSeconds <= seconds) return;
+            seconds = endSeconds;
+            previewIntervals.Add(new(seconds, start, end));
+        }
+
+        void AddSegment(AxisPosition end, bool rapid, double duration)
         {
             if (segments.Count >= MaximumSegments)
                 throw Error(sourceLine, $"Toolpath exceeds the {MaximumSegments:N0} segment limit.");
@@ -86,6 +134,7 @@ public static class GCodeParser
             Include(position);
             Include(end);
             segments.Add(new(position, end, rapid, sourceLine));
+            AddTime(position, end, duration);
             position = end;
         }
 
@@ -94,7 +143,7 @@ public static class GCodeParser
         while ((raw = reader.ReadLine()) is not null)
         {
             sourceLine++;
-            if (sourceLine > MaximumSourceLines) throw Error(sourceLine, "File exceeds 100,000 source lines.");
+            if (sourceLine > MaximumSourceLines) throw Error(sourceLine, $"File exceeds {MaximumSourceLines:N0} source lines.");
             if (raw.Length > 4096) throw Error(sourceLine, "Source line exceeds 4096 characters.");
             var code = RemoveComments(raw, sourceLine).Trim();
             if (code.Length == 0 || code == "%") continue;
@@ -147,7 +196,7 @@ public static class GCodeParser
                 }
                 else
                 {
-                    if (!"XYZIJRFSNP".Contains(letter)) throw Error(sourceLine, $"The {letter} word is not supported by file jobs.");
+                    if (!"XYZIJRFSNPT".Contains(letter)) throw Error(sourceLine, $"The {letter} word is not supported by file jobs.");
                     if (!values.TryAdd(letter, value)) throw Error(sourceLine, $"Duplicate {letter} word.");
                     if (letter == 'N' && (value < 0 || value > 9_999_999 || value != Math.Truncate(value)))
                         throw Error(sourceLine, "N line numbers must be integers between 0 and 9999999.");
@@ -156,6 +205,18 @@ public static class GCodeParser
             }
             if (canonical.Length == 0) continue;
             if (canonical.Length > 79) throw Error(sourceLine, "Command exceeds GRBL's 79-character line limit after comments and spaces are removed.");
+            if (values.TryGetValue('T', out var tool))
+            {
+                // GRBL retains T metadata (0..255) but has no automatic tool change command:
+                // https://github.com/gnea/grbl/blob/master/grbl/gcode.c (MAX_TOOL_NUMBER and Select tool).
+                if (tool < 0 || tool > 255 || tool != Math.Truncate(tool))
+                    throw Error(sourceLine, "T tool numbers must be integers between 0 and 255.");
+                if (selectedTool is not null && selectedTool != (int)tool)
+                    throw Error(sourceLine, "Multiple tools are not supported. Export each tool as a separate file.");
+                if (selectedTool is null && segments.Count > 0)
+                    throw Error(sourceLine, "Declare the tool before the first move. Mid-job tool selection is not supported.");
+                selectedTool = (int)tool;
+            }
             if (values.TryGetValue('S', out var speed))
             {
                 if (speed < 0 || speed > 1_000_000) throw Error(sourceLine, "S output speed must be between 0 and 1000000.");
@@ -176,7 +237,7 @@ public static class GCodeParser
                 if (hasAxes || hasArc || explicitMotion is not null) throw Error(sourceLine, "G4 dwell cannot share a block with motion.");
                 if (!values.TryGetValue('P', out var delay) || delay < 0 || delay > 86400)
                     throw Error(sourceLine, "G4 requires P seconds between 0 and 86400.");
-                seconds += delay;
+                AddTime(position, position, delay);
             }
             else if (values.ContainsKey('P')) throw Error(sourceLine, "P is supported only with G4 dwell.");
 
@@ -197,8 +258,7 @@ public static class GCodeParser
                 {
                     if (hasArc) throw Error(sourceLine, "I, J and R are only supported with G2/G3 arcs.");
                     var length = Distance(position, target);
-                    AddSegment(target, motion == 0);
-                    seconds += length / (motion == 0 ? RapidMillimetersPerMinute : feed!.Value) * 60;
+                    AddSegment(target, motion == 0, length / (motion == 0 ? RapidMillimetersPerMinute : feed!.Value) * 60);
                 }
                 else
                 {
@@ -226,15 +286,16 @@ public static class GCodeParser
                     var count = Math.Max(1, (int)Math.Ceiling(arc.Sweep / angleStep));
                     if (count > MaximumSegments - segments.Count)
                         throw Error(sourceLine, $"Arc exceeds the {MaximumSegments:N0} toolpath segment limit.");
+                    // Time uses true helical arc length, independent of preview tessellation chord length.
+                    double segmentDuration = Math.Sqrt(Math.Pow(arc.Radius * arc.Sweep, 2) + Math.Pow(target.Z - arcStart.Z, 2)) / feed!.Value * 60 / count;
                     for (int i = 1; i <= count; i++)
                     {
                         double progress = (double)i / count;
                         double angle = arc.StartAngle + (motion == 2 ? -1 : 1) * arc.Sweep * progress;
                         var end = i == count ? target : new AxisPosition(arc.CenterX + arc.Radius * Math.Cos(angle),
                             arc.CenterY + arc.Radius * Math.Sin(angle), arcStart.Z + (target.Z - arcStart.Z) * progress);
-                        AddSegment(end, false);
+                        AddSegment(end, false, segmentDuration);
                     }
-                    seconds += Math.Sqrt(Math.Pow(arc.Radius * arc.Sweep, 2) + Math.Pow(target.Z - arcStart.Z, 2)) / feed!.Value * 60;
                 }
                 if (absolute.Value)
                 {
@@ -251,7 +312,7 @@ public static class GCodeParser
         }
         if (lines.Count == 0) throw new FormatException("The file contains no executable G-code.");
         return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum ?? position, maximum ?? position,
-            seconds, usedInches, requiresStart);
+            seconds, usedInches, requiresStart, selectedTool, previewIntervals, initialPosition, position);
     }
 
     private static string RemoveComments(string raw, int sourceLine)

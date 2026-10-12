@@ -9,12 +9,61 @@ internal static class JobTests
     public static async Task RunAsync()
     {
         await CompletesOnlyAfterIdleAsync();
+        await StreamsDeclaredToolMetadataAsync();
+        await SimulatorToolMetadataDoesNotMoveAsync();
         await HoldsPendingAcknowledgementAndResumesAsync();
         await StopDiscardsJobAndLateAcknowledgementAsync();
         await ErrorAbortsWithoutContinuingAsync();
         await LostAcknowledgementClosesSessionAsync();
         await RejectsAmbiguousOriginAsync();
         await FaultsAbortQueuedMotionAsync();
+    }
+
+    private static async Task StreamsDeclaredToolMetadataAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.Inner.MotionDuration = TimeSpan.FromMilliseconds(50);
+            var program = Parse("G90 G94\nG17\nG20\nM9\nT1\nS18000 M3\nG54\nG0 X0 Y0\nG1 Z0.1 F35\nM5\nM30");
+            await c.StartJobAsync(program).WaitAsync(TimeSpan.FromSeconds(10));
+            Check(c.Job.State == GCodeJobState.Completed && c.Snapshot.IsIdle, "A file declaring T1 did not complete.");
+            Check(c.JobProgram?.ToolNumber == 1 && t.Commands.Count(x => x == "T1") == 1, "The declared tool metadata was dropped or replayed.");
+            Position(c.Snapshot.WorkPosition, 0, 0, 2.54);
+            var readback = new List<string>();
+            t.LineReceived += readback.Add;
+            await c.SendConsoleAsync("$G");
+            Check(readback.Any(line => line.StartsWith("[GC:", StringComparison.Ordinal) && line.Contains(" T1 ", StringComparison.Ordinal)), "Tool metadata did not persist through the job's later commands.");
+        });
+    }
+
+    private static async Task SimulatorToolMetadataDoesNotMoveAsync()
+    {
+        await using var transport = new SimulatedGrblTransport();
+        var received = new List<string>();
+        transport.LineReceived += received.Add;
+        await transport.OpenAsync();
+
+        async Task<string[]> Send(string command)
+        {
+            received.Clear();
+            await transport.WriteAsync(Encoding.ASCII.GetBytes(command + "\n"));
+            return received.ToArray();
+        }
+
+        var positionBefore = (await Send("?"))[0];
+        foreach (var command in new[] { "T0", "T255", "T1.0", "T1" })
+        {
+            Check((await Send(command)).SequenceEqual(["ok"]), $"Valid tool metadata was rejected: {command}");
+            Check((await Send("?"))[0] == positionBefore, $"Tool metadata moved the machine: {command}");
+        }
+        foreach (var command in new[] { "T-1", "T256", "T1.5", "T1T1", "T1T2", "T2M6", "T2G99" })
+        {
+            Check((await Send(command)).Single().StartsWith("error:", StringComparison.Ordinal), $"Invalid or unsupported tool command was accepted: {command}");
+            Check((await Send("$G"))[0].Contains(" T1 ", StringComparison.Ordinal), $"Rejected command changed tool metadata: {command}");
+            Check((await Send("?"))[0] == positionBefore, $"Rejected tool command moved the machine: {command}");
+        }
+        await transport.WriteAsync([0x18]);
+        Check((await Send("$G"))[0].Contains(" T0 ", StringComparison.Ordinal), "Reset did not clear tool metadata.");
     }
 
     private static async Task CompletesOnlyAfterIdleAsync()

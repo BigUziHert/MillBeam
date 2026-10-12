@@ -294,20 +294,9 @@
          <RowDefinition Height="Auto" />
          <RowDefinition Height="*" />
          <RowDefinition Height="Auto" />
-         <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
-        <Grid Margin="0,0,0,10">
-         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="*" />
-          <ColumnDefinition Width="Auto" />
-         </Grid.ColumnDefinitions>
+        <Grid Margin="0,0,0,10" Height="34">
          <TextBlock Text="3D Toolpath" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
-         <StackPanel Grid.Column="1" Orientation="Horizontal">
-          <Button Content="Iso" Tag="Iso" Click="View_Click" Padding="10,5" MinHeight="34" FontSize="14" />
-          <Button Content="Top" Tag="Top" Click="View_Click" Padding="10,5" MinHeight="34" FontSize="14" Margin="4,0,0,0" />
-          <Button Content="Front" Tag="Front" Click="View_Click" Padding="10,5" MinHeight="34" FontSize="14" Margin="4,0,0,0" />
-          <Button Content="Fit" Click="FitView_Click" Padding="10,5" MinHeight="34" FontSize="14" Margin="4,0,0,0" />
-         </StackPanel>
         </Grid>
         <Border Grid.Row="1" Background="#F3F8FD" BorderBrush="#DCEAF7" BorderThickness="1" CornerRadius="10" ClipToBounds="True">
          <local:ToolpathViewer x:Name="JobViewer" AutomationProperties.Name="3D G-code toolpath preview" />
@@ -315,14 +304,23 @@
         <Grid Grid.Row="2" Margin="0,10,0,0">
          <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
          </Grid.ColumnDefinitions>
-         <Button x:Name="PreviewPlayButton" Content="▶ Preview" Click="PreviewPlay_Click" MinHeight="34" Padding="10,5" FontSize="14" IsEnabled="False" ToolTip="Animate the preview only; does not move the machine." />
-         <Slider x:Name="PreviewSlider" Grid.Column="1" Minimum="0" Maximum="1" Value="0" Margin="10,0" VerticalAlignment="Center" IsEnabled="False" ValueChanged="PreviewSlider_Changed" AutomationProperties.Name="Toolpath preview position" />
-         <CheckBox x:Name="RapidsCheck" Grid.Column="2" Content="Rapids" IsChecked="True" Checked="Rapids_Changed" Unchecked="Rapids_Changed" />
+         <Button x:Name="PreviewPlayButton" Content="▶" Click="PreviewPlay_Click" Width="36" MinHeight="34" Padding="4" FontSize="15" IsEnabled="False" AutomationProperties.Name="Play toolpath preview" ToolTip="Play or pause the preview. This never moves the machine." />
+         <Button x:Name="PreviewSlowerButton" Grid.Column="1" Content="−" Click="PreviewSlower_Click" Width="30" Margin="6,0,0,0" MinHeight="34" Padding="2" FontSize="18" IsEnabled="False" AutomationProperties.Name="Slower preview" ToolTip="Decrease preview speed" />
+         <TextBlock x:Name="PreviewSpeedText" Grid.Column="2" Text="1x" Width="42" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" AutomationProperties.Name="Preview speed" />
+         <Button x:Name="PreviewFasterButton" Grid.Column="3" Content="+" Click="PreviewFaster_Click" Width="30" MinHeight="34" Padding="2" FontSize="18" IsEnabled="False" AutomationProperties.Name="Faster preview" ToolTip="Increase preview speed" />
+         <Button x:Name="PreviewStartButton" Grid.Column="4" Content="|◀" Click="PreviewStart_Click" Width="30" Margin="6,0,0,0" MinHeight="34" Padding="2" FontSize="12" IsEnabled="False" AutomationProperties.Name="Preview beginning" ToolTip="Jump to the beginning" />
+         <Slider x:Name="PreviewSlider" Grid.Column="5" Minimum="0" Maximum="1" Value="0" Margin="8,0" VerticalAlignment="Center" IsEnabled="False" ValueChanged="PreviewSlider_Changed" AutomationProperties.Name="Toolpath preview position" />
+         <Button x:Name="PreviewEndButton" Grid.Column="6" Content="▶|" Click="PreviewEnd_Click" Width="30" MinHeight="34" Padding="2" FontSize="12" IsEnabled="False" AutomationProperties.Name="Preview end" ToolTip="Jump to the end" />
+         <TextBlock x:Name="PreviewTimeText" Grid.Column="7" Text="Est. —" MinWidth="86" Margin="12,0,0,0" VerticalAlignment="Center" TextAlignment="Right" FontSize="13" Foreground="{StaticResource Muted}" ToolTip="Estimated job time at programmed feeds, including dwell. Rapids assume 1,000 mm/min; acceleration is excluded. Preview speed does not change job time." />
         </Grid>
-        <TextBlock x:Name="PreviewCaption" Grid.Row="3" Text="Drag to orbit · Scroll to zoom · Right-drag to pan" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,7,0,0" TextWrapping="Wrap" />
        </Grid>
       </Border>
       <Border Grid.Column="4" Style="{StaticResource Card}" Padding="14,12">
