@@ -6,19 +6,13 @@ namespace GenmitsuControl.Desktop;
 
 public sealed partial class ToolpathViewer
 {
-    private static readonly Brush CubePanelBrush = Brush("#F9FCFF");
-    private static readonly Pen CubePanelPen = Pen("#D5E3ED", 1);
     private static readonly Pen CubeEdgePen = Pen("#91A7B8", 0.8);
     private static readonly Brush CubeHoverBrush = Brush("#8DCCE9");
-    private static readonly Brush CubeSelectedBrush = Brush("#BCDFF1");
-    private static readonly Brush CubeBevelBrush = Brush("#D6E2EB");
-    private static readonly Brush CubeCornerBrush = Brush("#C5D5E1");
     private static readonly Brush CubeTopBrush = Brush("#FFFFFF");
-    private static readonly Brush CubeFrontBrush = Brush("#EDF3F7");
-    private static readonly Brush CubeSideBrush = Brush("#E1EAF1");
-    private static readonly Brush CubeButtonHoverBrush = Brush("#DCEFFA");
-    private static readonly Pen CubeIconPen = FrozenPen(InkBrush, 1.5);
-    private static readonly IReadOnlyList<CubeSurface> CubeSurfaces = CreateCubeSurfaces();
+    private static readonly Brush CubeFrontBrush = Brush("#E8EDF2");
+    private static readonly Brush CubeSideBrush = Brush("#CED8E2");
+    private static readonly Brush CubeActiveIconBrush = Brush("#008CAD");
+    private static readonly IReadOnlyList<CubeSurface> CubeFaces = CreateCubeFaces();
 
     private Vector3D _cameraDirection = Unit(new Vector3D(1, -1, 1));
     private Vector3D _cameraRight = Unit(new Vector3D(1, 1, 0));
@@ -62,7 +56,7 @@ public sealed partial class ToolpathViewer
 
     private bool BeginViewCubeDrag(Point point)
     {
-        if (!CubeBounds.Contains(point)) return false;
+        if (HitCube(point) is null) return false;
         _cubeDragging = true;
         _cubeDragDistance = 0;
         return true;
@@ -149,19 +143,42 @@ public sealed partial class ToolpathViewer
     private List<CubeTarget> BuildCubeTargets()
     {
         var bounds = CubeBounds;
-        var center = new Point(bounds.X + 78, bounds.Y + 100);
-        const double cubeScale = 32;
         var targets = new List<CubeTarget>(33);
-        foreach (var surface in CubeSurfaces)
+        var regions = new Dictionary<string, (string Kind, Vector3D Direction, GeometryGroup Geometry, Point Center, double Area)>();
+        // Full square faces provide the visible silhouette. These invisible tiles
+        // select faces, edges and corners without cutting bevels into the cube.
+        double[] divisions = { -1, -0.68, 0.68, 1 };
+        foreach (var face in CubeFaces)
         {
-            if (Vector3D.DotProduct(surface.Normal, _cameraDirection) <= 0.00001) continue;
-            var points = surface.Vertices.Select(vertex =>
+            if (Vector3D.DotProduct(face.Normal, _cameraDirection) <= 0.00001) continue;
+            var uAxis = (face.Vertices[1] - face.Vertices[0]) / 2;
+            var vAxis = (face.Vertices[3] - face.Vertices[0]) / 2;
+            for (int u = 0; u < 3; u++)
+            for (int v = 0; v < 3; v++)
             {
-                var p = Rotate(vertex.X, vertex.Y, vertex.Z);
-                return new Point(center.X + p.X * cubeScale, center.Y + p.Y * cubeScale);
-            }).ToArray();
-            var centroid = new Point(points.Average(point => point.X), points.Average(point => point.Y));
-            targets.Add(new CubeTarget(surface.Name, surface.Kind, centroid, Polygon(points), surface.Normal));
+                var direction = face.Normal + uAxis * (u - 1) + vAxis * (v - 1);
+                var name = CubeDirectionName(direction);
+                var kind = u == 1 && v == 1 ? "Face" : u == 1 || v == 1 ? "Edge" : "Corner";
+                var points = new[]
+                {
+                    ProjectCube(face.Normal + uAxis * divisions[u] + vAxis * divisions[v]),
+                    ProjectCube(face.Normal + uAxis * divisions[u + 1] + vAxis * divisions[v]),
+                    ProjectCube(face.Normal + uAxis * divisions[u + 1] + vAxis * divisions[v + 1]),
+                    ProjectCube(face.Normal + uAxis * divisions[u] + vAxis * divisions[v + 1])
+                };
+                var centroid = new Point(points.Average(p => p.X), points.Average(p => p.Y));
+                var area = Math.Abs(Vector.CrossProduct(points[1] - points[0], points[3] - points[0]));
+                if (!regions.TryGetValue(name, out var region))
+                    region = (kind, direction, new GeometryGroup { FillRule = FillRule.Nonzero }, centroid, area);
+                region.Geometry.Children.Add(Polygon(points));
+                if (area > region.Area) { region.Center = centroid; region.Area = area; }
+                regions[name] = region;
+            }
+        }
+        foreach (var (name, region) in regions)
+        {
+            region.Geometry.Freeze();
+            targets.Add(new CubeTarget(name, region.Kind, region.Center, region.Geometry, region.Direction));
         }
         void Button(string name, double x, double y, double width = 26, double height = 26)
         {
@@ -185,24 +202,36 @@ public sealed partial class ToolpathViewer
 
     private void DrawViewCube(DrawingContext dc)
     {
-        var bounds = CubeBounds;
-        dc.DrawRoundedRectangle(CubePanelBrush, CubePanelPen, bounds, 10, 10);
-        foreach (var target in BuildCubeTargets())
+        var visibleFaces = CubeFaces.Where(face => Vector3D.DotProduct(face.Normal, _cameraDirection) > 0.00001).ToArray();
+        foreach (var face in visibleFaces)
+        {
+            var fill = face.Normal.Z > 0 ? CubeTopBrush : face.Normal.X != 0 ? CubeSideBrush : CubeFrontBrush;
+            dc.DrawGeometry(fill, CubeEdgePen, Polygon(face.Vertices.Select(ProjectCube).ToArray()));
+        }
+        var targets = BuildCubeTargets();
+        // Nothing is painted behind the cube or the floating controls.
+        foreach (var target in targets)
         {
             if (target.Kind == "Control")
             {
-                if (target.Name == _cubeHover) dc.DrawGeometry(CubeButtonHoverBrush, null, target.Geometry);
                 DrawCubeControl(dc, target);
                 continue;
             }
-            var selected = Vector3D.DotProduct(Unit(target.Direction), _cameraDirection) > 0.999;
-            var fill = target.Name == _cubeHover ? CubeHoverBrush : selected ? CubeSelectedBrush
-                : target.Kind == "Corner" ? CubeCornerBrush : target.Kind == "Edge" ? CubeBevelBrush
-                : target.Direction.Z > 0 ? CubeTopBrush : target.Direction.X != 0 ? CubeSideBrush : CubeFrontBrush;
-            dc.DrawGeometry(fill, CubeEdgePen, target.Geometry);
-            if (target.Kind == "Face" && Vector3D.DotProduct(target.Direction, _cameraDirection) > 0.18)
-                DrawCubeLabel(dc, target);
+            if (target.Name == _cubeHover) dc.DrawGeometry(CubeHoverBrush, null, target.Geometry);
         }
+        foreach (var face in visibleFaces)
+        {
+            // Keep true cube edges and labels clear above the hover highlight.
+            dc.DrawGeometry(null, CubeEdgePen, Polygon(face.Vertices.Select(ProjectCube).ToArray()));
+            if (Vector3D.DotProduct(face.Normal, _cameraDirection) > 0.18)
+                DrawCubeLabel(dc, targets.Single(target => target.Name == face.Name));
+        }
+    }
+
+    private Point ProjectCube(Vector3D vertex)
+    {
+        var p = Rotate(vertex.X, vertex.Y, vertex.Z);
+        return new Point(CubeBounds.X + 78 + p.X * 38, CubeBounds.Y + 100 + p.Y * 38);
     }
 
     private void DrawCubeLabel(DrawingContext dc, CubeTarget target)
@@ -218,7 +247,8 @@ public sealed partial class ToolpathViewer
         };
         var x = Rotate(right.X, right.Y, right.Z);
         var y = Rotate(-up.X, -up.Y, -up.Z);
-        var label = MeasureText(target.Name, 10, InkBrush);
+        var label = MeasureText(target.Name, 13, InkBrush);
+        label.SetFontWeight(FontWeights.SemiBold);
         dc.PushTransform(new MatrixTransform(new Matrix(x.X, x.Y, y.X, y.Y, target.Center.X, target.Center.Y)));
         dc.DrawText(label, new Point(-label.Width / 2, -label.Height / 2));
         dc.Pop();
@@ -239,9 +269,10 @@ public sealed partial class ToolpathViewer
     private void DrawCubeControl(DrawingContext dc, CubeTarget target)
     {
         var c = target.Center;
+        var iconBrush = target.Name == _cubeHover ? CubeActiveIconBrush : InkBrush;
         if (target.Name == "HOME")
         {
-            dc.DrawGeometry(InkBrush, null, Polygon(new Point(c.X - 9, c.Y - 1), new Point(c.X, c.Y - 9),
+            dc.DrawGeometry(iconBrush, null, Polygon(new Point(c.X - 9, c.Y - 1), new Point(c.X, c.Y - 9),
                 new Point(c.X + 9, c.Y - 1), new Point(c.X + 6, c.Y - 1), new Point(c.X + 6, c.Y + 7),
                 new Point(c.X + 2, c.Y + 7), new Point(c.X + 2, c.Y + 2), new Point(c.X - 2, c.Y + 2),
                 new Point(c.X - 2, c.Y + 7), new Point(c.X - 6, c.Y + 7), new Point(c.X - 6, c.Y - 1)));
@@ -258,8 +289,8 @@ public sealed partial class ToolpathViewer
                     clockwise ? SweepDirection.Clockwise : SweepDirection.Counterclockwise, true, false);
             }
             geometry.Freeze();
-            dc.DrawGeometry(null, CubeIconPen, geometry);
-            dc.DrawGeometry(InkBrush, null, Polygon(new Point(c.X + sign * 8, c.Y + 2),
+            dc.DrawGeometry(null, FrozenPen(iconBrush, 1.5), geometry);
+            dc.DrawGeometry(iconBrush, null, Polygon(new Point(c.X + sign * 8, c.Y + 2),
                 new Point(c.X + sign * 4, c.Y - 4), new Point(c.X + sign * 11, c.Y - 4)));
         }
         else
@@ -270,22 +301,22 @@ public sealed partial class ToolpathViewer
                 "VIEW-UP" => new Vector(0, -1), _ => new Vector(0, 1)
             };
             var perpendicular = new Vector(-direction.Y, direction.X);
-            dc.DrawGeometry(MutedBrush, null, Polygon(c + direction * 5, c - direction * 3 + perpendicular * 5,
+            dc.DrawGeometry(target.Name == _cubeHover ? CubeActiveIconBrush : MutedBrush, null, Polygon(c + direction * 5, c - direction * 3 + perpendicular * 5,
                 c - direction * 3 - perpendicular * 5));
         }
     }
 
-    private static IReadOnlyList<CubeSurface> CreateCubeSurfaces()
+    private static string CubeDirectionName(Vector3D n) => string.Join('-', new[]
     {
-        const double bevel = 0.64;
-        var surfaces = new List<CubeSurface>(26);
+        n.X > 0 ? "RIGHT" : n.X < 0 ? "LEFT" : null,
+        n.Y > 0 ? "BACK" : n.Y < 0 ? "FRONT" : null,
+        n.Z > 0 ? "TOP" : n.Z < 0 ? "BOTTOM" : null
+    }.Where(part => part is not null));
+
+    private static IReadOnlyList<CubeSurface> CreateCubeFaces()
+    {
+        var surfaces = new List<CubeSurface>(6);
         static Vector3D V(double[] coordinates) => new(coordinates[0], coordinates[1], coordinates[2]);
-        static string Name(Vector3D n) => string.Join('-', new[]
-        {
-            n.X > 0 ? "RIGHT" : n.X < 0 ? "LEFT" : null,
-            n.Y > 0 ? "BACK" : n.Y < 0 ? "FRONT" : null,
-            n.Z > 0 ? "TOP" : n.Z < 0 ? "BOTTOM" : null
-        }.Where(part => part is not null));
         for (var axis = 0; axis < 3; axis++)
         foreach (var sign in new[] { -1, 1 })
         {
@@ -295,35 +326,10 @@ public sealed partial class ToolpathViewer
             var vertices = new List<Vector3D>();
             foreach (var (s, t) in new[] { (-1, -1), (1, -1), (1, 1), (-1, 1) })
             {
-                var p = new double[3]; p[axis] = sign; p[a] = s * bevel; p[b] = t * bevel;
+                var p = new double[3]; p[axis] = sign; p[a] = s; p[b] = t;
                 vertices.Add(V(p));
             }
-            surfaces.Add(new CubeSurface(Name(V(normal)), "Face", V(normal), vertices.ToArray()));
-        }
-        for (var freeAxis = 0; freeAxis < 3; freeAxis++)
-        foreach (var signA in new[] { -1, 1 })
-        foreach (var signB in new[] { -1, 1 })
-        {
-            var a = (freeAxis + 1) % 3;
-            var b = (freeAxis + 2) % 3;
-            var normal = new double[3]; normal[a] = signA; normal[b] = signB;
-            var vertices = new List<Vector3D>();
-            foreach (var (swap, sign) in new[] { (false, -1), (false, 1), (true, 1), (true, -1) })
-            {
-                var p = new double[3]; p[freeAxis] = sign * bevel;
-                p[a] = signA * (swap ? bevel : 1); p[b] = signB * (swap ? 1 : bevel);
-                vertices.Add(V(p));
-            }
-            surfaces.Add(new CubeSurface(Name(V(normal)), "Edge", V(normal), vertices.ToArray()));
-        }
-        foreach (var x in new[] { -1, 1 })
-        foreach (var y in new[] { -1, 1 })
-        foreach (var z in new[] { -1, 1 })
-        {
-            var normal = new Vector3D(x, y, z);
-            surfaces.Add(new CubeSurface(Name(normal), "Corner", normal,
-                new[] { new Vector3D(x, y * bevel, z * bevel), new Vector3D(x * bevel, y, z * bevel),
-                    new Vector3D(x * bevel, y * bevel, z) }));
+            surfaces.Add(new CubeSurface(CubeDirectionName(V(normal)), "Face", V(normal), vertices.ToArray()));
         }
         return surfaces;
     }

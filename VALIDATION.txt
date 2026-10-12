@@ -1,3 +1,15 @@
+G-code workspace revision 3 - cube appearance (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v3/MillBeam.exe
+Release publish succeeded with zero warnings/errors. The packaged job UI
+suite passed 1754 checks, including all 26 cube selections and rotation.
+Full square faces replace beveled geometry. The cube and floating controls
+have no background panel or border; hover regions appear only on the cube.
+No context-menu icon or axis indicator was added. Empty space surrounding
+the cube retains normal viewport input. Loaded screenshot inspected.
+
+Previous revision's broader validation follows; controller code unchanged.
+--------------------------------------------------------------------------
 G-code workspace revision 2 - validation record (2026-10-12)
 Branch: codex/gcode-workspace
 Platform: Windows x64; native WPF / .NET 8
