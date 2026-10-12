@@ -512,7 +512,9 @@ public sealed partial class ToolpathViewer : FrameworkElement
     {
         if (!double.IsFinite(horizontalPixels) || !double.IsFinite(verticalPixels)) return;
         BeginPointerOrbit();
-        double radiansPerPixel = 0.0028125 * (_zoom > 1 ? 1.35 : 1) / Math.Sqrt(Math.Max(1, _zoom));
+        // Boost close inspection, blending in before the last two wheel steps.
+        double closeZoomBoost = 1 + 0.25 * Math.Clamp((_zoom - 12) / 6, 0, 1);
+        double radiansPerPixel = 0.0028125 * (_zoom > 1 ? 1.35 : 1) * closeZoomBoost / Math.Sqrt(Math.Max(1, _zoom));
         if (_orbitFocusPending)
         {
             MarkInteractiveRender();

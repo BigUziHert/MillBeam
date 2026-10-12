@@ -1,3 +1,21 @@
+G-code workspace revision 13 - faster close-up orbit (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v13/MillBeam.exe
+
+Pointer orbit gains an additional 25 percent speed at 18x through maximum
+25x zoom, covering the two wheel steps below maximum. The boost blends in
+linearly from 12x to 18x; speeds through 12x are unchanged. Maximum-zoom gain
+is now 0.00094921875 radians per logical pixel. Existing full-turn and queued
+input checks use that new sensitivity; camera/pivot/zoom logic is unchanged.
+
+Release publish succeeded without warnings/errors. The exact package passed
+all 126 performance checks using Finishing.nc and the generated two-million-
+move, roughly 12-hour job, including full turns, centered pivot, cursor zoom,
+and synchronized grid projection. Evidence: ui-test-results/gcode-v13/performance.
+No physical CNC or user G-code was changed.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 12 - zoom at mouse pointer (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v12/MillBeam.exe
