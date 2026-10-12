@@ -400,8 +400,8 @@ public partial class MainWindow
                 Require(viewer.OrbitFocusPending, "release-before-focus check starts with unresolved depth");
                 Capture(); await viewer.WaitForRenderAsync(); Capture();
                 Check(!viewer.OrbitFocusPending && !viewer.RenderPending
-                    && Math.Abs(viewer.OrbitHeading - releasedHeading + 18 * .00045) < 1e-9
-                    && Math.Abs(viewer.OrbitPitch - releasedPitch - 8 * .00045) < 1e-9,
+                    && Math.Abs(viewer.OrbitHeading - releasedHeading + 18 * .0006075) < 1e-9
+                    && Math.Abs(viewer.OrbitPitch - releasedPitch - 8 * .0006075) < 1e-9,
                     name + ": releasing before focus resolves retains queued pointer motion exactly once");
 
                 viewer.SetView("BACK"); viewer.ZoomInteractive(25); Capture();

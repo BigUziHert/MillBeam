@@ -1,3 +1,23 @@
+G-code workspace revision 10 - close-up orbit speed adjustment (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v10/MillBeam.exe
+
+Pointer orbit above 1x zoom is 35 percent faster than revision 9, retaining
+the sqrt(zoom) scaling. Normal/zoomed-out speed and geometry-depth pivot
+behavior are unchanged. The existing queued-input regression expectation
+was updated to the new 25x gain of 0.0006075 radians per logical pixel.
+
+Release publish succeeded without warnings/errors. The exact package passed
+all 108 performance checks using Finishing.nc and the generated two-million-
+move, roughly 12-hour job. At 25x zoom, largest pointer steps were 0.043073
+degrees (ISO) and 0.024369 degrees (Top), approximately 1.35 times revision 9.
+The foreground pivot stayed centered within 1.2e-13 screen pixels.
+Evidence: ui-test-results/gcode-v10/performance-verified.
+Controller simulator suites were not rerun for this sensitivity-only change;
+their revision 9 results follow. No physical CNC or user G-code was changed.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 9 - geometry-depth orbit pivot (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v9/MillBeam.exe

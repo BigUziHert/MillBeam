@@ -135,7 +135,7 @@ The portable release is written to `release/win-x64`. `System.IO.Ports` is the o
 An opt-in performance check exercises a generated two-million-move, roughly 12-hour carving and optional local files. It records import allocations, redraw/camera timings, dispatcher responsiveness, cancellation, stale-render rejection, and bounded console behavior without connecting hardware. It also verifies upright orbit, synchronized grid/path projection during input and resize, and grid coverage after large pans and zooms, plus 25x close inspection with pointer reversals and drag/release screenshots for supplied files:
 
 ```powershell
-./release/gcode-workspace-v9/MillBeam.exe --performance-test ./ui-test-results/performance "C:\path\to\project.nc"
+./release/gcode-workspace-v10/MillBeam.exe --performance-test ./ui-test-results/performance "C:\path\to\project.nc"
 ```
 
 The smoke test connects to the simulator, operates the actual UI buttons through mode and datum changes, errors and mismatched settings, jogging, pause/resume, cancellation, homing, Work return, stop, and disconnect. It also checks branding, icon resources, the single disconnected badge, and complete-control visibility at normal, maximized, and compact sizes, and saves preview PNGs and logs before closing. Hardware verification with the user's controller is still required; automated tests do not establish physical stopping performance, a collision-free return path, or validate the selected acceleration on the machine.
