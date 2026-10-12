@@ -180,7 +180,8 @@ public partial class MainWindow
             for (int i = 0; i < 90; i++)
             {
                 viewer.PanInteractive(i < 45 ? 7 : -7, i < 45 ? -3 : 3);
-                viewer.ZoomInteractive(i < 45 ? 1.015 : 1 / 1.015);
+                viewer.ZoomInteractive(i < 45 ? 1.015 : 1 / 1.015,
+                    new Point(viewer.ActualWidth * .7, viewer.ActualHeight * .3));
                 if (i % 10 == 0) { Capture(); ValidateDisplayedScene(); }
                 await Task.Delay(16);
                 if (viewer.PublishedRenderVersion > beforePanZoom)
@@ -251,6 +252,7 @@ public partial class MainWindow
                 await ValidateCloseOrbit("TOP", 24, -.7);
                 await ValidateGeometryOrbitFocus();
                 await ValidateFullTurnOrbit();
+                await ValidateCursorZoom();
             }
 
             // These pans put the complete project far outside the viewport. An
@@ -309,6 +311,34 @@ public partial class MainWindow
             await viewer.WaitForRenderAsync();
             Check(!viewer.RenderPending && viewer.RenderedSegmentCount == 0,
                 name + ": clearing the file cancels rendering and discards the old path image");
+
+            async Task ValidateCursorZoom()
+            {
+                viewer.SetView("ISO"); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                var point = program.Segments.First(segment => !segment.Rapid).End;
+                var cursor = viewer.ProjectDisplayedPoint(point);
+                Require((cursor - new Point(viewer.ActualWidth / 2, viewer.ActualHeight / 2)).Length > 10,
+                    "cursor zoom tests a real off-center cut");
+                double maximumError = 0;
+                for (int direction = 0; direction < 2; direction++)
+                {
+                    for (int i = 0; i < 6; i++)
+                    {
+                        viewer.ZoomInteractive(direction == 0 ? 1.5 : 1 / 1.5, cursor);
+                        Capture(); ValidateDisplayedScene();
+                        maximumError = Math.Max(maximumError, (viewer.ProjectDisplayedPoint(point) - cursor).Length);
+                        await Task.Delay(16);
+                    }
+                    viewer.EndInteractiveRender(); Capture();
+                    await viewer.WaitForRenderAsync(); Capture(); ValidateDisplayedScene();
+                    maximumError = Math.Max(maximumError, (viewer.ProjectDisplayedPoint(point) - cursor).Length);
+                    SaveCloseScreenshot(direction == 0 ? "cursor-zoom-in" : "cursor-zoom-out");
+                }
+                Check(maximumError < 1e-5 && Math.Abs(viewer.ZoomFactor - 1) < 1e-9,
+                    name + ": zoom in/out keeps the original cutting point beneath the cursor during pending and completed frames");
+                closeViews.Add(new { view = "cursor-zoom", maximumAnchorErrorPixels = maximumError });
+            }
 
             async Task ValidateCloseOrbit(string view, int halfSteps, double verticalPixels)
             {

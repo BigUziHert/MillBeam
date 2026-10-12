@@ -14,7 +14,7 @@ namespace GenmitsuControl.Desktop;
 /// </summary>
 public sealed partial class ToolpathViewer : FrameworkElement
 {
-    private const string ViewportHelp = "Drag or Shift + middle drag to orbit · Mouse wheel to zoom · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
+    private const string ViewportHelp = "Drag or Shift + middle drag to orbit · Mouse wheel to zoom at cursor · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
     private static readonly Brush BackgroundBrush = Brush("#F3F9FF");
     private static readonly Brush InkBrush = Brush("#193853");
     private static readonly Brush MutedBrush = Brush("#6C859A");
@@ -487,7 +487,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
-        ZoomInteractive(Math.Pow(1.15, e.Delta / 120d));
+        ZoomInteractive(Math.Pow(1.15, e.Delta / 120d), e.GetPosition(this));
         e.Handled = true;
     }
 

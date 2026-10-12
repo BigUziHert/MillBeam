@@ -1,3 +1,27 @@
+G-code workspace revision 12 - zoom at mouse pointer (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v12/MillBeam.exe
+
+Mouse-wheel zoom now holds the point beneath the cursor fixed by shifting
+the camera center within its viewing plane. Every event uses the current
+desired scale and the actual clamped zoom change, including before earlier
+frames finish. Scrolling beyond either zoom limit does not pan the view.
+Orbit retains its centered geometry-depth pivot after cursor zoom.
+
+Release publish succeeded without warnings/errors. The exact package passed
+126 performance checks with Finishing.nc and the generated two-million-move,
+roughly 12-hour job. New checks cover off-center points, panned/rolled/inverted
+views, rapid wheel events, moving cursors, both limits, and orbit afterward.
+The real-file cursor anchor stayed within 2.6e-13 screen pixels during zoom
+in/out across pending and completed frames. Grid/path synchronization and
+full-turn orbit checks still pass. Evidence: ui-test-results/gcode-v12/performance.
+Native mouse-wheel verification imported Finishing.nc and zoomed in and out
+around an off-center notch, retaining its position beneath the pointer.
+Revision 12 is open offline with Finishing.nc loaded. No physical CNC or
+user G-code was changed. The older app was not interrupted.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 11 - continuous full-turn orbit (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v11/MillBeam.exe

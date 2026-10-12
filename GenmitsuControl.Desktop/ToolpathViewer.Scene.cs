@@ -48,11 +48,26 @@ public sealed partial class ToolpathViewer
         InvalidateGeometry();
     }
 
-    internal void ZoomInteractive(double factor)
+    internal void ZoomInteractive(double factor, Point? anchor = null)
     {
+        if (!double.IsFinite(factor) || factor <= 0) return;
+        var cursor = anchor ?? new Point(ActualWidth / 2, ActualHeight / 2);
+        if (!double.IsFinite(cursor.X) || !double.IsFinite(cursor.Y) || ActualWidth < 1 || ActualHeight < 1) return;
         RecenterOnViewport();
+        // Resolve the desired scale for every wheel event, even when the last
+        // event's image is still rendering. Use the clamped change at zoom limits.
+        UpdateScale();
+        double oldScale = _scale;
+        double zoom = Math.Clamp(_zoom * factor, 0.12, 25);
+        if (zoom == _zoom) return;
         MarkInteractiveRender();
-        _zoom = Math.Clamp(_zoom * factor, 0.12, 25);
+        _zoom = zoom;
+        UpdateScale();
+        // Translate within the camera plane so the entire viewing ray beneath
+        // the cursor keeps its screen position, at any depth or orientation.
+        var offset = (_cameraRight * (cursor.X - ActualWidth / 2)
+            - _cameraUp * (cursor.Y - ActualHeight / 2)) * (1 / oldScale - 1 / _scale);
+        _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
         InvalidateGeometry();
     }
 

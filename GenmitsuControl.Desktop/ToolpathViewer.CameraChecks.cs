@@ -220,6 +220,70 @@ public sealed partial class ToolpathViewer
             Check(Math.Abs(_zoom - 13.225) < 1e-10 && IsCentered(inspectedPoint),
                 "consecutive zoom and pan events use the current scale before rendering");
 
+            foreach (bool inverted in new[] { false, true })
+            {
+                ArrangeInspection(8);
+                if (inverted)
+                {
+                    OrbitCamera(0.3, Math.PI);
+                    RollCamera(Math.PI / 2);
+                }
+                PanInteractive(37, -29);
+                var cursorDetail = OffsetFromCenter(3, -2);
+                var cursor = CurrentCamera().Project(cursorDetail);
+                ZoomInteractive(1.75, cursor);
+                bool anchoredIn = (CurrentCamera().Project(cursorDetail) - cursor).Length < 1e-8
+                    && Math.Abs(_zoom - 14) < 1e-10;
+                ZoomInteractive(1 / 1.75, cursor);
+                Check(anchoredIn && (CurrentCamera().Project(cursorDetail) - cursor).Length < 1e-8
+                    && Math.Abs(_zoom - 8) < 1e-10 && IsValidBasis(),
+                    (inverted ? "rolled upside-down" : "oblique panned")
+                    + " cursor zoom keeps an off-center world detail under the mouse in both directions");
+            }
+
+            ArrangeInspection(10);
+            var firstDetail = OffsetFromCenter(-4, 3);
+            var firstCursor = CurrentCamera().Project(firstDetail);
+            // Wheel events may arrive faster than the renderer. Do not update
+            // scale or render between them: each event must use the desired view.
+            for (int i = 0; i < 35; i++) ZoomInteractive(1.01, firstCursor);
+            bool burstAnchored = (CurrentCamera().Project(firstDetail) - firstCursor).Length < 1e-8
+                && _zoom > 14;
+            for (int i = 0; i < 35; i++) ZoomInteractive(1 / 1.01, firstCursor);
+            Check(burstAnchored && (CurrentCamera().Project(firstDetail) - firstCursor).Length < 1e-8
+                && Math.Abs(_zoom - 10) < 1e-10,
+                "rapid cursor zoom events keep the same detail fixed without waiting for a render");
+
+            ZoomInteractive(1.15, firstCursor);
+            var secondDetail = OffsetFromCenter(5, -4);
+            var secondCursor = CurrentCamera().Project(secondDetail);
+            ZoomInteractive(1.15, secondCursor);
+            Check((CurrentCamera().Project(secondDetail) - secondCursor).Length < 1e-8
+                && (CurrentCamera().Project(firstDetail) - firstCursor).Length > 1,
+                "moving the mouse between wheel events immediately changes the anchored detail");
+
+            var zoomedViewportCenter = _center;
+            OrbitCamera(0.37, -0.18);
+            Check(IsCentered(zoomedViewportCenter) && _center == zoomedViewportCenter && _pan.Length < 1e-10,
+                "orbit after cursor zoom rotates about the new viewport center without a pan jump");
+
+            foreach (var limit in new[] { (Start: 24.0, Factor: 2.0, Bound: 25.0), (Start: 0.13, Factor: 0.5, Bound: 0.12) })
+            {
+                ArrangeInspection(limit.Start);
+                var cursorDetail = OffsetFromCenter(4, -3);
+                var cursor = CurrentCamera().Project(cursorDetail);
+                ZoomInteractive(limit.Factor, cursor);
+                bool anchoredAtLimit = _zoom == limit.Bound
+                    && (CurrentCamera().Project(cursorDetail) - cursor).Length < 1e-8;
+                var limitedCamera = CurrentCamera();
+                ZoomInteractive(limit.Factor, new Point(13, 29));
+                ZoomInteractive(limit.Factor, new Point(ActualWidth - 17, ActualHeight - 31));
+                Check(anchoredAtLimit && _zoom == limit.Bound && points.All(point =>
+                        (CurrentCamera().Project(point) - limitedCamera.Project(point)).Length < 1e-8),
+                    (limit.Bound > 1 ? "maximum" : "minimum")
+                    + " zoom preserves the cursor anchor on arrival and further wheel events cannot pan the view");
+            }
+
             var expectedFitCenter = _program is { HasMotion: true } program
                 ? new AxisPosition((program.Min.X + program.Max.X) / 2,
                     (program.Min.Y + program.Max.Y) / 2, (program.Min.Z + program.Max.Z) / 2)
