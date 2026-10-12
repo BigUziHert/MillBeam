@@ -95,6 +95,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         };
         Unloaded += (_, _) =>
         {
+            ResetPointerOrbit();
             _renderSuspended = true;
             _renderAwaiting = false;
             _interactiveRender = false;
@@ -146,6 +147,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     public void Fit()
     {
+        ResetPointerOrbit();
         _center = _program is { HasMotion: true } program
             ? new AxisPosition((program.Min.X + program.Max.X) / 2, (program.Min.Y + program.Max.Y) / 2,
                 (program.Min.Z + program.Max.Z) / 2)
@@ -294,6 +296,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
                 PublishedRenderVersion = version;
                 PublishedViewVersion = viewVersion;
                 _renderAwaiting = false;
+                ResolvePendingOrbitFocus();
                 InvalidateVisual();
                 if (_geometryDirty && _interactiveRender)
                 {
@@ -314,6 +317,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
                 _pathCamera = null;
                 _renderError = "Preview rendering failed: " + error.Message;
                 _renderAwaiting = false;
+                ResetPointerOrbit();
                 InvalidateVisual();
             }, DispatcherPriority.Background);
         }
@@ -407,6 +411,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _dragStart = e.GetPosition(this);
         _panning = e.ChangedButton != MouseButton.Left
             && !(e.ChangedButton == MouseButton.Middle && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+        if (_panning) ResetPointerOrbit();
+        else BeginPointerOrbit();
         Cursor = _panning ? Cursors.ScrollAll : Cursors.SizeAll;
         CaptureMouse();
         e.Handled = true;
@@ -450,7 +456,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _cubeDragging = false;
         UpdateViewCubeHover(e.GetPosition(this));
         Cursor = Cursors.Hand;
-        if (_interactiveRender) EndInteractiveRender();
+        EndPointerOrbit();
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
@@ -462,6 +468,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (e.Key is Key.Home or Key.F or Key.Left or Key.Right or Key.Up or Key.Down)
+            ResetPointerOrbit();
         switch (e.Key)
         {
             case Key.Home: SetView("ISO"); break;
@@ -502,7 +510,16 @@ public sealed partial class ToolpathViewer : FrameworkElement
     /// <summary>Keep close inspection controllable without changing discrete cube/keyboard rotations.</summary>
     internal void OrbitPointer(double horizontalPixels, double verticalPixels)
     {
-        double radiansPerPixel = 0.0045 / Math.Sqrt(Math.Max(1, _zoom));
+        if (!double.IsFinite(horizontalPixels) || !double.IsFinite(verticalPixels)) return;
+        BeginPointerOrbit();
+        double radiansPerPixel = 0.00225 / Math.Sqrt(Math.Max(1, _zoom));
+        if (_orbitFocusPending)
+        {
+            MarkInteractiveRender();
+            _pendingOrbitHorizontal = WrapAngle(_pendingOrbitHorizontal + horizontalPixels * radiansPerPixel);
+            _pendingOrbitPitch = Math.Clamp(_pendingOrbitPitch + verticalPixels * radiansPerPixel, -Math.PI / 2, Math.PI / 2);
+            return;
+        }
         OrbitInteractive(horizontalPixels * radiansPerPixel, verticalPixels * radiansPerPixel);
     }
 

@@ -25,6 +25,13 @@ public sealed partial class ToolpathViewer
     private ToolpathCamera _displayedCamera;
     private IReadOnlyList<ToolpathGridLine> _displayedGridLines = Array.Empty<ToolpathGridLine>();
     private (ToolpathCamera Camera, double Width, double Height, double Floor, bool Inches)? _gridCacheKey;
+    private bool _pointerOrbitActive;
+    private bool _orbitFocusPending;
+    private double _pendingOrbitHorizontal;
+    private double _pendingOrbitPitch;
+
+    internal AxisPosition OrbitCenter => _center;
+    internal bool OrbitFocusPending => _orbitFocusPending;
 
     private ToolpathCamera CurrentCamera() => new(new Vector3D(_center.X, _center.Y, _center.Z),
         _cameraRight, _cameraUp, _scale, _pan.X, _pan.Y, ActualWidth, ActualHeight);
@@ -59,6 +66,68 @@ public sealed partial class ToolpathViewer
         var offset = (-_cameraRight * _pan.X + _cameraUp * _pan.Y) / _scale;
         _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
         _pan = default;
+    }
+
+    internal void BeginPointerOrbit()
+    {
+        if (_pointerOrbitActive) return;
+        _pointerOrbitActive = true;
+        if (_orbitFocusPending) return;
+        RecenterOnViewport();
+        UpdateScale();
+        if (_program is not { HasMotion: true } || TryResolveOrbitFocus()) return;
+
+        // A pan/zoom may still be rendering. Pick from that desired view before
+        // rotating it, rather than using the old frame's unrelated center depth.
+        // Input remains responsive; only camera deltas wait for this one frame.
+        _orbitFocusPending = true;
+        _pendingOrbitHorizontal = 0;
+        _pendingOrbitPitch = _orbitPitch;
+        InvalidateGeometry();
+    }
+
+    internal void EndPointerOrbit()
+    {
+        _pointerOrbitActive = false;
+        EndInteractiveRender();
+    }
+
+    private void ResetPointerOrbit()
+    {
+        _pointerOrbitActive = false;
+        _orbitFocusPending = false;
+        _pendingOrbitHorizontal = 0;
+    }
+
+    private bool TryResolveOrbitFocus()
+    {
+        if (_pathCamera is not { } published || _pathFrame is not { } frame) return false;
+        UpdateScale();
+        var current = CurrentCamera();
+        // Compare projections, not center/pan fields: folding pan into the center
+        // and moving the center along its depth ray both preserve the image.
+        var anchor = new AxisPosition(published.Center.X, published.Center.Y, published.Center.Z);
+        if ((current.Right - published.Right).Length > 1e-10 || (current.Up - published.Up).Length > 1e-10
+            || Math.Abs(current.Scale - published.Scale) > 1e-10
+            || current.Width != published.Width || current.Height != published.Height
+            || (current.Project(anchor) - published.Project(anchor)).Length > 1e-6) return false;
+        if (frame.CenterFocus is { } focus)
+        {
+            var offset = _cameraDirection * Vector3D.DotProduct(focus - current.Center, _cameraDirection);
+            _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
+        }
+        // Empty space deliberately keeps the existing depth. Neither case changes
+        // projection, and later drag frames must not choose a different pivot.
+        return true;
+    }
+
+    private void ResolvePendingOrbitFocus()
+    {
+        if (!_orbitFocusPending || !TryResolveOrbitFocus()) return;
+        double horizontal = _pendingOrbitHorizontal, vertical = _pendingOrbitPitch - _orbitPitch;
+        _orbitFocusPending = false;
+        _pendingOrbitHorizontal = 0;
+        if (horizontal != 0 || vertical != 0) OrbitCamera(horizontal, vertical);
     }
 
     private void DrawGrid(DrawingContext dc, ToolpathCamera camera)

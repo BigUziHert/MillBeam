@@ -49,6 +49,7 @@ public sealed partial class ToolpathViewer
     {
         var target = HitCube(point);
         if (target is null) return false;
+        ResetPointerOrbit();
         switch (target.Name)
         {
             case "HOME": SetView("ISO"); break;

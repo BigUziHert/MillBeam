@@ -1,3 +1,46 @@
+G-code workspace revision 9 - geometry-depth orbit pivot (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v9/MillBeam.exe
+
+Pointer orbit speed is halved again: 0.00225 radians per logical pixel at
+normal zoom, divided by sqrt(zoom) above 1x. Each pointer gesture now samples
+the nearest original cutting segment within 24 logical pixels of viewport
+center. Overlapping candidates select the frontmost depth; rapids do not
+steal focus. The pivot moves only along the center viewing ray, so choosing
+its depth preserves the existing image. Empty space keeps the old depth.
+The chosen pivot remains fixed throughout the gesture.
+
+Picking runs on the render worker using conservative source-block bounds,
+independently of display simplification. If the desired camera is still
+rendering, pointer deltas wait for its matching geometry frame and are then
+applied once. Releasing early preserves input; Fit, a new file, unload,
+explicit camera commands, and render errors clear pending gesture state.
+
+Release publish succeeded without warnings/errors. The exact package passed
+all simulator suites: 274 controller UI, 1943 job UI, 31 shutdown, and 51
+update-window checks. It also passed 108 performance checks using Finishing.nc
+and the two-million-move synthetic
+12-hour job. New checks cover overlapping/raised cuts, rapid exclusion,
+crossings, oblique projection, blank centers, cancellation, delayed frames,
+early release, Fit cancellation, and a foreground detail from Finishing.nc.
+That detail's pivot agreed with an original cut within 4.3e-14 screen pixels
+and stayed centered within 1.2e-13 pixels through large reversed drags.
+The old focus plane differed by 5,332 projected pixels of depth in that test,
+which explains why a screen-centered pivot could still swing details away.
+
+At 25x zoom the packaged Finishing test published 39 ISO frames and 48 Top
+frames during 48 pointer events, comparable to revision 8. All 74 scene
+samples, including 40 during pending rendering, retained synchronized grid
+and path projection. Local timings: read/parse 575 ms, initial view 756 ms,
+playback redraw/capture 25-28 ms. Timings are observations, not guarantees.
+Evidence and inspected drag/release images: ui-test-results/gcode-v9/performance.
+The final package also imported Finishing.nc through its native file dialog
+and passed manual maximum-zoom drag/reverse checks. It is left open offline
+with the file loaded. The previously running app was not interrupted.
+No physical CNC/serial port was used and user G-code files were unchanged.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 8 - controlled close-up orbit (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v8/MillBeam.exe

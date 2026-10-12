@@ -17,7 +17,7 @@ internal sealed class ToolpathRenderWorker : IDisposable
         CancellationToken ProgramCancellation, CancellationToken Cancellation);
 
     internal sealed record Frame(BitmapSource Cuts, BitmapSource Rapids, int Segments, double PixelError,
-        double Milliseconds, bool Interactive);
+        double Milliseconds, bool Interactive, Vector3D? CenterFocus, double CenterFocusDistance);
 
     private sealed record Work(Request Request, TaskCompletionSource<Frame> Completion);
     private readonly object _gate = new();
@@ -246,8 +246,9 @@ internal sealed class ToolpathRenderWorker : IDisposable
         token.ThrowIfCancellationRequested();
         var cuts = raster.Bitmap(false);
         var rapids = raster.Bitmap(true);
+        var focus = FindCenterFocus(request.Program.Segments, _sourceBlocks, request, token);
         return new Frame(cuts, rapids, raster.SegmentCount, screenTolerance + cacheError,
-            watch.Elapsed.TotalMilliseconds, request.Interactive);
+            watch.Elapsed.TotalMilliseconds, request.Interactive, focus.Position, focus.Distance);
     }
 
     private static Vector3D Position(AxisPosition point) => new(point.X, point.Y, point.Z);
@@ -276,7 +277,10 @@ internal sealed class ToolpathRenderWorker : IDisposable
         return blocks;
     }
 
-    private static bool IntersectsViewport(SourceBlock block, Request request, double margin)
+    private static bool IntersectsViewport(SourceBlock block, Request request, double margin) =>
+        IntersectsRectangle(block, request, -margin, -margin, request.Width + margin, request.Height + margin);
+
+    private static bool IntersectsRectangle(SourceBlock block, Request request, double left, double top, double right, double bottom)
     {
         double minX = double.PositiveInfinity, minY = minX, maxX = double.NegativeInfinity, maxY = maxX;
         for (int corner = 0; corner < 8; corner++)
@@ -287,7 +291,62 @@ internal sealed class ToolpathRenderWorker : IDisposable
             minX = Math.Min(minX, projected.X); minY = Math.Min(minY, projected.Y);
             maxX = Math.Max(maxX, projected.X); maxY = Math.Max(maxY, projected.Y);
         }
-        return minX <= request.Width + margin && maxX >= -margin && minY <= request.Height + margin && maxY >= -margin;
+        return minX <= right && maxX >= left && minY <= bottom && maxY >= top;
+    }
+
+    private static (Vector3D? Position, double Distance) FindCenterFocus(IReadOnlyList<ToolpathSegment> segments,
+        IReadOnlyList<SourceBlock>? blocks, Request request, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        const double radius = 24, distanceTieSquared = 1e-10;
+        double centerX = request.Width / 2, centerY = request.Height / 2;
+        double closestSquared = radius * radius, frontmostDepth = double.NegativeInfinity;
+        var direction = Vector3D.CrossProduct(request.Right, request.Up);
+        Vector3D? focus = null;
+        if (blocks is not null)
+        {
+            foreach (var block in blocks)
+            {
+                token.ThrowIfCancellationRequested();
+                if (IntersectsRectangle(block, request, centerX - radius, centerY - radius, centerX + radius, centerY + radius))
+                    Inspect(block.First, block.Count);
+            }
+        }
+        else Inspect(0, segments.Count);
+        return (focus, focus.HasValue ? Math.Sqrt(closestSquared) : double.PositiveInfinity);
+
+        void Inspect(int first, int count)
+        {
+            for (int index = first; index < first + count; index++)
+            {
+                if ((index & 1023) == 0) token.ThrowIfCancellationRequested();
+                var segment = segments[index];
+                if (segment.Rapid) continue;
+                var start = Position(segment.Start);
+                var span = Position(segment.End) - start;
+                var projected = ProjectToRaster(start, request, 1, 1);
+                double x = projected.X - centerX, y = projected.Y - centerY;
+                double dx = Vector3D.DotProduct(span, request.Right) * request.Scale;
+                double dy = -Vector3D.DotProduct(span, request.Up) * request.Scale;
+                double lengthSquared = dx * dx + dy * dy;
+                // A segment pointing directly at the camera projects to one point. Its nearest
+                // visible endpoint supplies the depth instead of an arbitrary endpoint order.
+                double fraction = lengthSquared > 1e-20 ? Math.Clamp(-(x * dx + y * dy) / lengthSquared, 0, 1)
+                    : Vector3D.DotProduct(span, direction) > 0 ? 1 : 0;
+                double nearestX = x + dx * fraction, nearestY = y + dy * fraction;
+                double squaredDistance = nearestX * nearestX + nearestY * nearestY;
+                if (squaredDistance > radius * radius) continue;
+                var point = start + span * fraction;
+                double depth = Vector3D.DotProduct(point - request.Center, direction);
+                // Projection proximity wins first. Equal-distance cuts use the frontmost source
+                // point, matching the visible feature rather than the program's bounds midpoint.
+                if (focus.HasValue && squaredDistance >= closestSquared - distanceTieSquared
+                    && (Math.Abs(squaredDistance - closestSquared) > distanceTieSquared || depth <= frontmostDepth)) continue;
+                focus = point;
+                closestSquared = squaredDistance;
+                frontmostDepth = depth;
+            }
+        }
     }
 
     private static void WalkVisibleBlocks(IReadOnlyList<ToolpathSegment> segments, IReadOnlyList<SourceBlock> blocks,
@@ -464,6 +523,65 @@ internal sealed class ToolpathRenderWorker : IDisposable
             && ProjectToRaster(obliqueBlock.Max, obliqueRequest, 1, 1).X > 20
             && IntersectsViewport(obliqueBlock, obliqueRequest, 0),
             "oblique source block projection considers all eight corners rather than only its minimum and maximum");
+
+        var depthSegments = new[]
+        {
+            new ToolpathSegment(new AxisPosition(-10, 0, -10), new AxisPosition(10, 0, -10), false, 1),
+            new ToolpathSegment(new AxisPosition(-10, 0, 6), new AxisPosition(10, 0, 6), false, 2),
+            new ToolpathSegment(new AxisPosition(-10, 0, 100), new AxisPosition(10, 0, 100), true, 3)
+        };
+        var depthBlocks = BuildSourceBlocks(depthSegments, CancellationToken.None, blockSize: 1);
+        var depthFocus = FindCenterFocus(depthSegments, depthBlocks, cullingRequest with { Center = new Vector3D(0, 0, -4) }, CancellationToken.None);
+        Check(depthFocus.Position == new Vector3D(0, 0, 6) && depthFocus.Distance == 0,
+            "center focus selects the frontmost raised cut rather than bounds depth or an overlapping rapid");
+        var crossingSegments = new[]
+        {
+            new ToolpathSegment(new AxisPosition(-100_000, 0, -10), new AxisPosition(100_000, 0, 10), false, 1)
+        };
+        var crossingFocus = FindCenterFocus(crossingSegments, BuildSourceBlocks(crossingSegments, CancellationToken.None),
+            cullingRequest, CancellationToken.None);
+        Check(crossingFocus.Position == new Vector3D(0, 0, 0) && crossingFocus.Distance == 0,
+            "center focus interpolates depth on a crossing segment with both endpoints far outside the viewport");
+        var blankSegments = new[]
+        {
+            new ToolpathSegment(new AxisPosition(0, 25, 5), new AxisPosition(10, 25, 5), false, 1),
+            new ToolpathSegment(new AxisPosition(-10, 0, 100), new AxisPosition(10, 0, 100), true, 2)
+        };
+        var blankFocus = FindCenterFocus(blankSegments, BuildSourceBlocks(blankSegments, CancellationToken.None, blockSize: 1),
+            cullingRequest, CancellationToken.None);
+        Check(blankFocus.Position is null && double.IsPositiveInfinity(blankFocus.Distance),
+            "blank center and nearby rapids provide no cut focus outside the 24-pixel selection radius");
+        var facingSegment = new[] { new ToolpathSegment(new AxisPosition(0, 0, 9), new AxisPosition(0, 0, 2), false, 1) };
+        var facingFocus = FindCenterFocus(facingSegment, null, cullingRequest, CancellationToken.None);
+        Check(facingFocus.Position == new Vector3D(0, 0, 9),
+            "a cut aimed directly toward the camera supplies its frontmost endpoint regardless of source direction");
+        var nearerSegments = new[]
+        {
+            new ToolpathSegment(new AxisPosition(-10, 1, -10), new AxisPosition(10, 1, -10), false, 1),
+            new ToolpathSegment(new AxisPosition(-10, 2, 6), new AxisPosition(10, 2, 6), false, 2)
+        };
+        var nearerFocus = FindCenterFocus(nearerSegments, null, cullingRequest, CancellationToken.None);
+        Check(nearerFocus.Position == new Vector3D(0, 1, -10) && nearerFocus.Distance == 1,
+            "screen proximity takes priority over depth when nearby cuts do not overlap");
+        AxisPosition AsPosition(Vector3D vector) => new(vector.X, vector.Y, vector.Z);
+        var centerRay = projectionRequest.Center - right * (projectionRequest.PanX / projectionRequest.Scale)
+            + up * (projectionRequest.PanY / projectionRequest.Scale);
+        var obliqueSegments = new[]
+        {
+            new ToolpathSegment(AsPosition(centerRay - right * 8 + depth * 3),
+                AsPosition(centerRay + right * 12 + depth * 13), false, 1)
+        };
+        var obliqueFocus = FindCenterFocus(obliqueSegments, BuildSourceBlocks(obliqueSegments, CancellationToken.None),
+            projectionRequest, CancellationToken.None);
+        Check(obliqueFocus.Position is { } focusPoint && (focusPoint - (centerRay + depth * 7)).Length < 1e-9
+            && obliqueFocus.Distance < 1e-9,
+            "panned oblique center focus interpolates source geometry on the exact projected center ray");
+        using var focusCancellation = new CancellationTokenSource();
+        focusCancellation.Cancel();
+        bool focusCanceled = false;
+        try { FindCenterFocus(depthSegments, depthBlocks, cullingRequest, focusCancellation.Token); }
+        catch (OperationCanceledException) { focusCanceled = true; }
+        Check(focusCanceled, "source block center-focus selection observes render cancellation");
 
         var raster = new PathRaster(20, 20, 1, CancellationToken.None);
         double phase = 0;

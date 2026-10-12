@@ -228,18 +228,28 @@ public partial class MainWindow
 
             if (expectedMoves is null)
             {
-                viewer.SetView("ISO");
+                viewer.SetView("ISO"); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
                 var normalZoomDirection = viewer.CameraDirection;
+                double normalHeading = viewer.OrbitHeading, normalPitch = viewer.OrbitPitch;
                 viewer.OrbitPointer(4, 2);
                 double normalZoomAngle = Vector3D.AngleBetween(normalZoomDirection, viewer.CameraDirection);
+                Check(Math.Abs(viewer.OrbitHeading - normalHeading + .009) < 1e-12
+                    && Math.Abs(viewer.OrbitPitch - normalPitch - .0045) < 1e-12,
+                    name + ": pointer orbit uses the requested slower 0.00225-radian-per-pixel base gain");
+                viewer.EndPointerOrbit();
                 viewer.SetView("ISO"); viewer.ZoomInteractive(25);
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
                 var closeZoomDirection = viewer.CameraDirection;
                 viewer.OrbitPointer(4, 2);
                 double closeZoomAngle = Vector3D.AngleBetween(closeZoomDirection, viewer.CameraDirection);
+                viewer.EndPointerOrbit();
                 Check(closeZoomAngle > 0 && closeZoomAngle < normalZoomAngle / 2,
                     name + ": the same small pointer motion is slower and more controllable at maximum zoom");
                 await ValidateCloseOrbit("ISO", 24, .7);
                 await ValidateCloseOrbit("TOP", 24, -.7);
+                await ValidateGeometryOrbitFocus();
             }
 
             // These pans put the complete project far outside the viewport. An
@@ -310,7 +320,7 @@ public partial class MainWindow
                 {
                     var pannedCamera = viewer.GetDisplayedCamera();
                     viewer.OrbitPointer(0, 0);
-                    viewer.EndInteractiveRender(); Capture();
+                    viewer.EndPointerOrbit(); Capture();
                     await viewer.WaitForRenderAsync(); Capture();
                     ValidateDisplayedScene();
                     Check(new[] { program.Min, program.Max, new AxisPosition(0, 0, 0) }.All(position =>
@@ -318,6 +328,8 @@ public partial class MainWindow
                         name + ": starting orbit after an off-center pan preserves the visible project position");
                 }
                 var originalCamera = viewer.GetDisplayedCamera();
+                viewer.BeginPointerOrbit();
+                var originalFocus = viewer.OrbitCenter;
                 var originalDirection = viewer.CameraDirection;
                 var originalUp = viewer.CameraUp;
                 long initialVersion = viewer.PublishedRenderVersion;
@@ -349,12 +361,12 @@ public partial class MainWindow
                     && (viewer.CameraUp - originalUp).Length < 1e-9
                     && Math.Abs(viewer.ZoomFactor - 25) < 1e-9,
                     name + ": close " + view + " pointer reversals restore the camera without roll or zoom drift");
-                viewer.EndInteractiveRender(); Capture();
+                viewer.EndPointerOrbit(); Capture();
                 await viewer.WaitForRenderAsync(); Capture();
                 ValidateDisplayedScene();
                 var finalCamera = viewer.GetDisplayedCamera();
                 Check(!viewer.RenderPending && viewer.PublishedViewVersion == viewer.DesiredViewVersion
-                    && !viewer.RenderIsInteractive && finalCamera.Center == originalCamera.Center
+                    && !viewer.RenderIsInteractive && finalCamera.Center == new Vector3D(originalFocus.X, originalFocus.Y, originalFocus.Z)
                     && finalCamera.PanX == originalCamera.PanX && finalCamera.PanY == originalCamera.PanY
                     && finalCamera.Scale == originalCamera.Scale && double.IsFinite(viewer.RenderPixelError)
                     && viewer.RenderPixelError <= .85 + 1e-9,
@@ -363,6 +375,135 @@ public partial class MainWindow
                 closeViews.Add(new { view, zoom = viewer.ZoomFactor, framesDuringDrag = interactiveFrames.Count,
                     largestPointerStepDegrees, largestInteractivePixelError = largestPixelError,
                     finalPixelError = viewer.RenderPixelError, finalSegments = viewer.RenderedSegmentCount });
+            }
+
+            async Task ValidateGeometryOrbitFocus()
+            {
+                // Starting while a new camera is rendering must keep pointer input
+                // queued until that camera's geometry can establish the pivot.
+                viewer.SetView("FRONT"); viewer.ZoomInteractive(25); Capture();
+                var pendingDirection = viewer.CameraDirection;
+                viewer.BeginPointerOrbit(); viewer.OrbitPointer(20, -10);
+                Check(viewer.OrbitFocusPending && viewer.CameraDirection == pendingDirection,
+                    name + ": an orbit started during a pending camera render waits for matching geometry depth");
+                var pendingWatch = Stopwatch.StartNew();
+                while (viewer.OrbitFocusPending && pendingWatch.Elapsed < TimeSpan.FromSeconds(5))
+                    await Task.Delay(20);
+                Check(!viewer.OrbitFocusPending && (viewer.CameraDirection - pendingDirection).Length > 1e-6,
+                    name + ": the first matching frame resolves orbit depth and applies queued pointer motion");
+                viewer.EndPointerOrbit(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+
+                viewer.SetView("RIGHT"); viewer.ZoomInteractive(25); Capture();
+                double releasedHeading = viewer.OrbitHeading, releasedPitch = viewer.OrbitPitch;
+                viewer.BeginPointerOrbit(); viewer.OrbitPointer(18, 8); viewer.EndPointerOrbit();
+                Require(viewer.OrbitFocusPending, "release-before-focus check starts with unresolved depth");
+                Capture(); await viewer.WaitForRenderAsync(); Capture();
+                Check(!viewer.OrbitFocusPending && !viewer.RenderPending
+                    && Math.Abs(viewer.OrbitHeading - releasedHeading + 18 * .00045) < 1e-9
+                    && Math.Abs(viewer.OrbitPitch - releasedPitch - 8 * .00045) < 1e-9,
+                    name + ": releasing before focus resolves retains queued pointer motion exactly once");
+
+                viewer.SetView("BACK"); viewer.ZoomInteractive(25); Capture();
+                var directionBeforeFit = viewer.CameraDirection;
+                viewer.BeginPointerOrbit(); viewer.OrbitPointer(30, -20);
+                Require(viewer.OrbitFocusPending, "fit-cancellation check starts with unresolved depth");
+                viewer.Fit(); Capture(); await viewer.WaitForRenderAsync(); Capture();
+                Check(!viewer.OrbitFocusPending && !viewer.RenderPending
+                    && viewer.CameraDirection == directionBeforeFit && viewer.ZoomFactor == 1,
+                    name + ": fitting while focus is pending discards old gesture motion and prevents a late orbit");
+
+                // Near FRONT makes depth errors conspicuous: the old bounding-box
+                // focus plane can be far behind a visible foreground cutting pass.
+                viewer.SetView("FRONT"); viewer.OrbitInteractive(.15, .12);
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                var cameraBeforePan = viewer.GetDisplayedCamera();
+                var foregroundDirection = viewer.CameraDirection;
+                Vector3D foregroundPoint = default;
+                double foregroundDepth = double.NegativeInfinity;
+                await Task.Run(() =>
+                {
+                    foreach (var segment in program.Segments)
+                    {
+                        if (segment.Rapid) continue;
+                        var midpoint = new Vector3D((segment.Start.X + segment.End.X) / 2,
+                            (segment.Start.Y + segment.End.Y) / 2, (segment.Start.Z + segment.End.Z) / 2);
+                        if (midpoint.Z > 0 || midpoint.X < program.Min.X + (program.Max.X - program.Min.X) * .25
+                            || midpoint.X > program.Min.X + (program.Max.X - program.Min.X) * .75
+                            || midpoint.Y < program.Min.Y + (program.Max.Y - program.Min.Y) * .25
+                            || midpoint.Y > program.Min.Y + (program.Max.Y - program.Min.Y) * .75) continue;
+                        double depth = Vector3D.DotProduct(midpoint - cameraBeforePan.Center, foregroundDirection);
+                        if (depth > foregroundDepth) { foregroundDepth = depth; foregroundPoint = midpoint; }
+                    }
+                });
+                Require(double.IsFinite(foregroundDepth), "geometry focus test has a real interior carving segment at Z <= 0");
+                var foreground = new AxisPosition(foregroundPoint.X, foregroundPoint.Y, foregroundPoint.Z);
+                var foregroundScreen = cameraBeforePan.Project(foreground);
+                viewer.PanInteractive(viewer.ActualWidth / 2 - foregroundScreen.X,
+                    viewer.ActualHeight / 2 - foregroundScreen.Y);
+                viewer.ZoomInteractive(25); viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                var oldFocusCamera = viewer.GetDisplayedCamera();
+                viewer.BeginPointerOrbit();
+                var pivot = viewer.OrbitCenter;
+                var pivotVector = new Vector3D(pivot.X, pivot.Y, pivot.Z);
+                Require(!viewer.OrbitFocusPending, "a matching close-view frame resolves orbit focus immediately");
+
+                // This source scan is deliberately confined to the opt-in harness.
+                // Verify the selected center-ray depth against unsimplified cuts.
+                double nearestCutSquared = double.PositiveInfinity;
+                await Task.Run(() =>
+                {
+                    foreach (var segment in program.Segments)
+                    {
+                        if (segment.Rapid) continue;
+                        var first = new Vector3D(segment.Start.X, segment.Start.Y, segment.Start.Z);
+                        var delta = new Vector3D(segment.End.X - segment.Start.X,
+                            segment.End.Y - segment.Start.Y, segment.End.Z - segment.Start.Z);
+                        double fraction = delta.LengthSquared > 0
+                            ? Math.Clamp(Vector3D.DotProduct(pivotVector - first, delta) / delta.LengthSquared, 0, 1) : 0;
+                        nearestCutSquared = Math.Min(nearestCutSquared, (pivotVector - first - delta * fraction).LengthSquared);
+                    }
+                });
+                double pivotSourceErrorPixels = Math.Sqrt(nearestCutSquared) * oldFocusCamera.Scale;
+                double resolvedDepthPixels = Math.Abs(Vector3D.DotProduct(pivotVector - oldFocusCamera.Center,
+                    viewer.CameraDirection)) * oldFocusCamera.Scale;
+                Check(pivotSourceErrorPixels < 1e-4 && resolvedDepthPixels > 2,
+                    name + ": close near-front orbit pivots at real foreground cut depth instead of the old focus plane");
+                var originalDirection = viewer.CameraDirection;
+                var originalUp = viewer.CameraUp;
+                double maximumCenterError = 0;
+                for (int i = 0; i < 24; i++)
+                {
+                    int sign = i < 12 ? 1 : -1;
+                    viewer.OrbitPointer(sign * 70, sign * 25);
+                    Require(viewer.OrbitCenter == pivot && !viewer.OrbitFocusPending,
+                        "orbit focus remains frozen for the whole pointer gesture");
+                    ValidateCameraBasis();
+                    if (i % 4 == 0)
+                    {
+                        Capture(); ValidateDisplayedScene();
+                        var point = viewer.ProjectDisplayedPoint(pivot);
+                        maximumCenterError = Math.Max(maximumCenterError,
+                            (point - new Point(viewer.ActualWidth / 2, viewer.ActualHeight / 2)).Length);
+                    }
+                    await Task.Delay(16);
+                    if (i == 11) SaveCloseScreenshot("foreground-orbit-drag");
+                }
+                viewer.EndPointerOrbit(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                maximumCenterError = Math.Max(maximumCenterError,
+                    (viewer.ProjectDisplayedPoint(pivot) - new Point(viewer.ActualWidth / 2, viewer.ActualHeight / 2)).Length);
+                Check(maximumCenterError < 1e-5 && viewer.OrbitCenter == pivot
+                    && (viewer.CameraDirection - originalDirection).Length < 1e-9
+                    && (viewer.CameraUp - originalUp).Length < 1e-9,
+                    name + ": foreground geometry stays centered through large reversed drags and release");
+                SaveCloseScreenshot("foreground-orbit-released");
+                closeViews.Add(new { view = "foreground-focus", pivotSourceErrorPixels, resolvedDepthPixels,
+                    maximumCenterErrorPixels = maximumCenterError });
             }
 
             void SaveCloseScreenshot(string suffix)
