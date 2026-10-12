@@ -426,16 +426,61 @@ public partial class MainWindow
             "a stopped file cannot resume and loses its setup confirmation");
         Capture("MillBeam-job-stopped.png");
 
-        const string shortProgram = "G21 G90 G17 G94 G54\nM5\nG0 X10 Y10 Z5\nG1 X20 Y15 Z0 F300\nG1 X30 Y10 Z-1\nG0 Z5\nM5\nM30";
+        const string shortProgram = "G21 G90 G17 G94 G54\nT1M6\nM5\nG0 X10 Y10 Z5\nG1 X20 Y15 Z0 F300\nG1 X30 Y10 Z-1\nG0 Z5\nM5\nM30";
         await Import(shortProgram, "completion-check.nc");
+        Assert(_program is { HasMotion: true, RequiresInitialToolSetup: true, ToolNumber: 1 }
+            && _program.SourceText == shortProgram,
+            "a startup T1M6 imports as manual initial tool setup and preserves the original source");
+        Assert(Equals(WorkZeroCheck.Content, "Work zero & T1 installed")
+            && JobMessageText.Text.Contains("Install tool T1", StringComparison.Ordinal)
+            && JobDetails.Text.Contains("Tool: T1 (manual setup)", StringComparison.Ordinal),
+            "startup M6 identifies tool T1 in the setup checkbox, message and file details");
+        Assert(WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled && _controller?.Snapshot.Connected != true,
+            "importing startup M6 while offline cannot bypass setup confirmation or start motion");
+        AssertLayout("initial manual tool setup workspace");
+        Capture("MillBeam-job-initial-tool-setup.png");
         PortPicker.SelectedItem = SimulatorPort;
         Click(ConnectButton);
         await WaitUntil(() => !_uiBusy && _controller?.Snapshot.CanMutate == true, "a fresh simulator connects after Stop");
         _activeSimulator!.MotionDuration = TimeSpan.FromMilliseconds(160);
+        Assert(WorkZeroCheck.IsEnabled && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled
+            && JobMessageText.Text.Contains("Install tool T1", StringComparison.Ordinal),
+            "connected startup M6 still requires explicit work-zero and installed-tool confirmation");
+        WorkZeroCheck.IsChecked = true;
+        Assert(StartJobButton.IsEnabled, "confirming tool T1 and work zero enables the manually prepared file");
+
+        await Import(shortProgram.Replace("T1M6\n", "", StringComparison.Ordinal), "no-tool-change.nc");
+        Assert(_program is { RequiresInitialToolSetup: false } && Equals(WorkZeroCheck.Content, "Work zero & tool checked")
+            && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled
+            && !JobDetails.Text.Contains("manual setup", StringComparison.OrdinalIgnoreCase)
+            && !JobMessageText.Text.Contains("Install tool T1", StringComparison.Ordinal),
+            "replacing an M6 file with a regular file clears its tool-specific message and previous confirmation");
+        WorkZeroCheck.IsChecked = true;
+        Assert(StartJobButton.IsEnabled, "the replacement file can be confirmed independently");
+        await Import(shortProgram, "completion-check.nc");
+        WorkZeroCheck.IsChecked = true;
+        Assert(StartJobButton.IsEnabled && Equals(WorkZeroCheck.Content, "Work zero & T1 installed"),
+            "tool-specific setup can be confirmed again before a subsequent import");
+        const string laterToolChange = "G21 G90 G17 G94 G54\nT1M6\nG0 X10 Y10 Z5\nG1 X20 Y15 Z0 F300\nT1M6\nM30";
+        await Import(laterToolChange, "unsupported-later-tool-change.nc");
+        Assert(_program is null && _jobImportError is not null && _jobImportError.Contains("M6", StringComparison.Ordinal)
+            && JobStateText.Text == "Import failed" && JobFileName.Text == "No file loaded",
+            "an M6 after motion is rejected rather than treated as initial manual setup");
+        Assert(Equals(WorkZeroCheck.Content, "Work zero & tool checked") && WorkZeroCheck.IsChecked != true
+            && !StartJobButton.IsEnabled && !PreviewSlider.IsEnabled
+            && !JobDetails.Text.Contains("Tool: T1", StringComparison.Ordinal),
+            "a failed tool-change import clears stale setup confirmation, tool details and runnable preview");
+
+        await Import(shortProgram, "completion-check.nc");
+        Assert(_program is { RequiresInitialToolSetup: true } && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled,
+            "reloading the valid startup M6 file requires fresh setup confirmation");
         WorkZeroCheck.IsChecked = true;
         Click(StartJobButton);
         await WaitUntil(() => !_uiBusy && _controller!.Job.State == GCodeJobState.Completed,
-            "the short file reaches confirmed physical completion");
+            "the manually prepared startup M6 file reaches confirmed simulator completion");
+        Assert(_controller!.JobProgram is { RequiresInitialToolSetup: true, ToolNumber: 1 } completedProgram
+            && completedProgram.SourceText == shortProgram && completedProgram.Lines.All(line => !line.Command.Contains("M6", StringComparison.Ordinal)),
+            "run preparation preserves the original manual-setup source while streaming only controller-supported commands");
         Assert(_controller!.Snapshot.IsIdle && _controller.Job.AcknowledgedLines == _controller.Job.TotalLines
             && _controller.Job.Progress == 1 && JobProgressBar.Value == 100 && JobStateText.Text == "Complete",
             "completion requires Idle and shows all file commands accepted");

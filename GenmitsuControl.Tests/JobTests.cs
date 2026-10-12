@@ -10,6 +10,7 @@ internal static class JobTests
     {
         await CompletesOnlyAfterIdleAsync();
         await StreamsDeclaredToolMetadataAsync();
+        await StreamsInitialManualToolSetupAsync();
         await SimulatorToolMetadataDoesNotMoveAsync();
         await HoldsPendingAcknowledgementAndResumesAsync();
         await StopDiscardsJobAndLateAcknowledgementAsync();
@@ -34,6 +35,49 @@ internal static class JobTests
             await c.SendConsoleAsync("$G");
             Check(readback.Any(line => line.StartsWith("[GC:", StringComparison.Ordinal) && line.Contains(" T1 ", StringComparison.Ordinal)), "Tool metadata did not persist through the job's later commands.");
         });
+    }
+
+    private static async Task StreamsInitialManualToolSetupAsync()
+    {
+        foreach (var toolBlock in new[] { "T1M6", "T1\nM6" })
+        {
+            await WithController(async (c, t) =>
+            {
+                t.Inner.MotionDuration = TimeSpan.FromMilliseconds(50);
+                // Deliberately leave spindle/output on at EOF to exercise the sender's final M5 M9.
+                var source = "(Fusion-style initial manual tool setup)\nG90G94\nG17\nG20\nM9\n" + toolBlock +
+                    "\nS18000M3\nG54\nG0X0Y0\nG1Z0.1F35";
+                int lastSourceLine = toolBlock.Contains('\n') ? 11 : 10;
+                var program = Parse(source);
+                Check(program.RequiresInitialToolSetup && program.ToolNumber == 1,
+                    "Startup M6 did not retain the required manual tool setup metadata.");
+                Check(program.Lines.Count == 9 && program.Lines.Single(line => line.Command == "T1").SourceLine == 6,
+                    "Normalizing startup M6 dropped T metadata or counted a skipped command.");
+                Check(program.Lines[^1].SourceLine == lastSourceLine,
+                    "Normalizing startup M6 shifted original source-line numbers.");
+
+                await c.StartJobAsync(program).WaitAsync(TimeSpan.FromSeconds(10));
+                Check(c.Job.State == GCodeJobState.Completed && c.Snapshot.IsIdle,
+                    "A file declaring initial manual tool setup did not complete.");
+                Check(c.JobProgram is { RequiresInitialToolSetup: true, ToolNumber: 1 } reparsed
+                    && reparsed.SourceText == source && reparsed.Lines.SequenceEqual(program.Lines),
+                    "Controller reparse lost initial tool setup metadata, original text or source mapping.");
+                Check(c.Job.AcknowledgedLines == 9 && c.Job.TotalLines == 9 && c.Job.CurrentSourceLine == lastSourceLine,
+                    "Job progress counted skipped M6 or lost the final source line.");
+                Position(c.Snapshot.WorkPosition, 0, 0, 2.54);
+                var commands = t.Commands.ToArray();
+                Check(commands.Count(command => command == "T1") == 1
+                    && !commands.Any(command => command.Contains("M6", StringComparison.Ordinal)),
+                    "Initial tool setup sent M6 to GRBL or dropped/replayed T1.");
+                Check(commands.Last() == "M5 M9", "EOF did not synchronize spindle and coolant off.");
+                var readback = new ConcurrentQueue<string>();
+                t.LineReceived += readback.Enqueue;
+                await c.SendConsoleAsync("$G");
+                Check(readback.Any(line => line.StartsWith("[GC:", StringComparison.Ordinal)
+                    && line.Contains(" M5 M9 T1 ", StringComparison.Ordinal)),
+                    "Final modal state did not retain T1 with spindle and coolant off.");
+            });
+        }
     }
 
     private static async Task SimulatorToolMetadataDoesNotMoveAsync()

@@ -87,6 +87,8 @@ public partial class MainWindow
             PreviewSlider.Value = 0;
             JobViewer.SetProgress(0);
             AppendLog($"[Job] {parsed.Name} loaded · {parsed.Lines.Count:N0} commands. Preview only; no movement commanded.");
+            if (parsed.RequiresInitialToolSetup)
+                AppendLog($"[Job] Initial M6 handled as manual setup: install tool T{parsed.ToolNumber} before starting. M6 will not be sent to the controller.");
         }
         catch (Exception ex)
         {
@@ -216,6 +218,11 @@ public partial class MainWindow
             && s.ActiveCoordinateSystem == "G54" && s.WorkPosition is not null && !_uiBusy && !_importing;
         ImportJobButton.IsEnabled = DemoJobButton.IsEnabled = CanImportJob;
         WorkZeroCheck.IsEnabled = ready && !active;
+        bool manualToolSetup = _program?.RequiresInitialToolSetup == true;
+        WorkZeroCheck.Content = manualToolSetup ? $"Work zero & T{_program!.ToolNumber} installed" : "Work zero & tool checked";
+        WorkZeroCheck.ToolTip = manualToolSetup
+            ? $"Install tool T{_program!.ToolNumber} manually, then confirm the current G54 work zero and clear travel path before starting."
+            : "Confirm the current G54 work zero, tool, and clear travel path before starting this file.";
         StartJobButton.IsEnabled = ready && WorkZeroCheck.IsChecked == true && !active;
         PauseJobButton.IsEnabled = active && !_jobControlPending && (job!.CanPause || job.CanResume);
         PauseJobButton.Content = job?.CanResume == true ? "Resume" : job?.State == GCodeJobState.Pausing ? "Pausing…" : "Pause";
@@ -232,7 +239,7 @@ public partial class MainWindow
             double unit = _displayInches ? 25.4 : 1;
             string bounds = string.Create(CultureInfo.CurrentCulture, $"{(p.Max.X - p.Min.X) / unit:0.##} × {(p.Max.Y - p.Min.Y) / unit:0.##} × {(p.Max.Z - p.Min.Z) / unit:0.##} {UnitSymbol}");
             JobDetails.Text = $"Path bounds: {bounds}\nEstimated: {Duration(p.EstimatedDuration)}\nUnits: {(p.UsesInches ? "includes inches (G20)" : "millimeters (G21)")}"
-                + (p.ToolNumber is int tool ? $"\nTool: T{tool}" : "")
+                + (p.ToolNumber is int tool ? $"\nTool: T{tool}" + (p.RequiresInitialToolSetup ? " (manual setup)" : "") : "")
                 + "\nEstimate excludes acceleration; rapid moves assume 1,000 mm/min."
                 + (p.RequiresStartPosition ? "\nOffline preview assumes a 0,0,0 start. Actual work position is applied before running." : "");
         }
@@ -249,9 +256,12 @@ public partial class MainWindow
         JobStateText.Foreground = Brush(_jobImportError is not null || thisJob && job!.State == GCodeJobState.Failed ? "#9B2E3C" : "#087E88");
         JobMessageText.Text = _jobImportError ?? (thisJob ? job!.Message : _program is null
             ? "You can preview files without connecting a machine."
-            : s?.Connected != true ? "Connect a controller or the simulator to run."
+            : s?.Connected != true ? (manualToolSetup ? $"Install tool T{_program.ToolNumber} before starting. " : "") + "Connect a controller or the simulator to run."
             : !ready ? "Wait for Idle with verified mode and G54 work coordinates."
-            : WorkZeroCheck.IsChecked != true ? "Check the work zero, tool, and travel path before starting." : "Start sends this file to the connected controller.");
+            : WorkZeroCheck.IsChecked != true ? manualToolSetup
+                ? $"Install tool T{_program.ToolNumber}, then check the work zero and travel path."
+                : "Check the work zero, tool, and travel path before starting."
+            : "Start sends this file to the connected controller.");
         JobMessageText.ToolTip = JobMessageText.Text;
         double progress = thisJob ? job!.Progress : 0;
         JobProgressBar.Value = progress * 100;

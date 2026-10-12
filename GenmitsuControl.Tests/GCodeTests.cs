@@ -12,6 +12,7 @@ internal static class GCodeTests
         DurationAndStartingPosition();
         FeedTimedPreviewWithDwells();
         SingleToolCamFiles();
+        InitialManualToolSetup();
         LargeCamFiles();
         RejectUnsupportedAndMalformedFiles();
         ValidateLimitsAndImmutability();
@@ -94,7 +95,7 @@ internal static class GCodeTests
         string[] commands =
         [
             "G53G0X10", "G55", "G10L20P1X0", "G92X0", "G43.1Z1", "G18", "G19", "G93", "G90.1", "G28", "G81X1Y1Z-2R1",
-            "T1M6", "M0", "M1", "M7", "$H", "$J=G91X1F100", "#1=20", "G1X[1+2]", "G1X1*27", "/G1X1", "G1A10", "G2X1Y1K1",
+            "M0", "M1", "M7", "$H", "$J=G91X1F100", "#1=20", "G1X[1+2]", "G1X1*27", "/G1X1", "G1A10", "G2X1Y1K1",
             "T-1", "T256", "T1.5", "T1T1", "T1\nT2", "G0X1\nT1",
             "G1X1X2F100", "G90G91", "G0G1X1F100", "M3M5S100", "G20G21", "G1X1F0", "F-1", "S-1", "M3", "M4",
             "G1X1", "G1X1FNaN", "G1X1e3F100", "G1X1.2.3F100", "G1XF100", "(unclosed", "(nested(comment))", ")",
@@ -169,6 +170,7 @@ internal static class GCodeTests
             "X-0.85Y0.0731Z0.1011\nX-0.8492Y0.0777Z0.1\nZ0.6\n";
         var program = Parse(source);
         Check(program.ToolNumber == 1 && program.UsesInches, "Single-tool CAM metadata was not retained.");
+        Check(!program.RequiresInitialToolSetup, "T metadata alone must not become an M6 setup request.");
         Check(program.Lines.Count == 17 && program.Lines[4] == new GCodeLine(5, "T1"), "Supported T metadata must remain in the transmitted file.");
         Check(program.Segments.Count == 9 && program.EstimatedDuration > TimeSpan.Zero, "CAM moves or estimate missing.");
         Position(program.Segments[^1].End, -.8492 * 25.4, .0777 * 25.4, .6 * 25.4);
@@ -177,6 +179,59 @@ internal static class GCodeTests
         Check(Parse("T255\nG21G90\nG0X1").ToolNumber == 255, "Maximum GRBL tool number was rejected.");
         Reject("T1\nG21G90\nG0X1\nT2", 4);
         Reject("T1\nG21G90\nG0X1\nT1M6", 4);
+    }
+
+    private static void InitialManualToolSetup()
+    {
+        // Representative Fusion header from Moe Fitter Tag, including original line 12's initial T1M6.
+        const string source = "G90G94\nG17\nG20\n(CAM comment)\n(CAM comment)\n(CAM comment)\n(CAM comment)\n\n" +
+            "(TOOL/MILL,0.0625,0,0.5,0)\n(STOCK/BLOCK,11,5,0.5125,0,0,0)\nM9\nT1M6\nS18000M3\nG54\nM9\n" +
+            "G0X-3.1881Y-0.5221\nZ0.6\nG1Z0.2F70\nZ0.1\nX-3.1968Y-0.5246Z0.0997F35\nZ0.6\n";
+        var program = Parse(source);
+        Check(program.RequiresInitialToolSetup && program.ToolNumber == 1, "Initial manual tool setup metadata is missing.");
+        Check(program.SourceText == source, "Normalizing M6 must preserve the complete original source.");
+        Check(program.Lines.Count == 14 && program.Lines.Single(line => line.SourceLine == 12).Command == "T1",
+            "Initial T1M6 must retain T1 at its original source line.");
+        Check(program.Lines.All(line => !line.Command.Contains("M6", StringComparison.Ordinal)), "M6 must never be transmitted to GRBL.");
+        Check(program.Segments.Count == 6 && program.Segments[0].SourceLine == 16 && program.Segments[^1].SourceLine == 21,
+            "Manual setup changed the toolpath or source mapping.");
+        Position(program.Segments[^1].End, -3.1968 * 25.4, -.5246 * 25.4, .6 * 25.4);
+
+        var reparsed = GCodeParser.Parse(program.SourceText, program.Name, new(10, 20, 30));
+        Check(reparsed.RequiresInitialToolSetup && reparsed.ToolNumber == 1 && reparsed.SourceText == source &&
+            reparsed.Lines.SequenceEqual(program.Lines), "Run-time reparse lost the manual setup requirement or normalization.");
+        Position(reparsed.Segments[0].Start, 10, 20, 30);
+
+        var separate = Parse("N10T2\nN20M6 (install selected tool)\nG21G90\nG0X1");
+        Check(separate.RequiresInitialToolSetup && separate.ToolNumber == 2 && separate.Lines.SequenceEqual(new[]
+        {
+            new GCodeLine(1, "T2"), new GCodeLine(3, "G21G90"), new GCodeLine(4, "G0X1")
+        }), "Standalone initial M6 must be validated then omitted without renumbering later commands.");
+        var reversed = Parse("n10 m06 t2\nG21G90\nG0X1");
+        Check(reversed.RequiresInitialToolSetup && reversed.ToolNumber == 2 && reversed.Lines[0] == new GCodeLine(1, "T2"),
+            "Initial setup must be independent of T/M6 word order, casing and leading zeroes.");
+        var setupOnly = Parse("T2\nM6");
+        Check(setupOnly.RequiresInitialToolSetup && !setupOnly.HasMotion && setupOnly.Lines.Count == 1,
+            "An empty normalized M6 block must still record setup metadata without inventing movement.");
+
+        Reject("M6\nT1", 1, messageContains: "requires a T tool number");
+        Reject("T1M6\nM6", 2, messageContains: "Only one initial M6");
+        Reject("T1M6\nT2", 2, messageContains: "Multiple tools");
+        Reject("T1\nM6T2", 2, messageContains: "Multiple tools");
+        Reject("T1M6M6", 1, messageContains: "Conflicting M codes");
+        Reject("T1\nG21G90\nG0X0\nM6", 4, messageContains: "before motion");
+        Reject("T1\nG0\nM6", 3, messageContains: "before motion");
+        Reject("T1\nS100M3\nM5\nM6", 4, messageContains: "before motion");
+        Reject("T1\nS0M4\nM5\nM6", 4, messageContains: "before motion");
+        Reject("T1\nM8\nM9\nM6", 4, messageContains: "before motion");
+        Reject("T1\nM30\nM6", 3, messageContains: "Commands after M2/M30");
+        // No motion, dwell, output, program-end or modal side effect may hide inside a normalized setup block.
+        foreach (string command in new[]
+        {
+            "M6G0", "G0X1M6", "M6X1", "M6G1X1F100", "G2I1M6", "M6G4P1", "M6P1",
+            "M6M3S100", "S100M4M6", "M8M6", "M6M5", "M9M6", "M6M2", "M30M6",
+            "M6G21", "G54M6", "M6G49", "M6G80", "M6F100", "S0M6"
+        }) Reject("T1\nG21G90\n" + command, 3, messageContains: "can share a block only with T and N");
     }
 
     private static void LargeCamFiles()
@@ -193,12 +248,14 @@ internal static class GCodeTests
     }
 
     private static GCodeProgram Parse(string text, AxisPosition? start = null) => GCodeParser.Parse(text, "sample.nc", start);
-    private static void Reject(string text, int line, AxisPosition? start = null, bool requireExactLine = true)
+    private static void Reject(string text, int line, AxisPosition? start = null, bool requireExactLine = true, string? messageContains = null)
     {
         try { Parse(text, start); }
         catch (FormatException error)
         {
             Check(error.Message.StartsWith(requireExactLine ? $"Line {line}:" : "Line ", StringComparison.Ordinal), $"Wrong source line in error: {error.Message}");
+            if (messageContains is not null)
+                Check(error.Message.Contains(messageContains, StringComparison.Ordinal), $"Expected error containing '{messageContains}', received '{error.Message}'.");
             return;
         }
         throw new Exception($"Unsafe or invalid G-code was accepted: {text}");

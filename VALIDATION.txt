@@ -1,3 +1,29 @@
+G-code workspace revision 5 - initial manual tool setup (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v5/MillBeam.exe
+Release publish succeeded with zero warnings/errors. The exact packaged EXE
+passed scripts/ci-smoke.ps1: 274 controller UI, 1943 job UI, 31 shutdown,
+and 51 update dialog checks. Manual setup text and checkbox fit the layout.
+Core/controller regression runner: 78 passed, 0 failed. New cases cover
+combined/separate startup M6, source mapping and metadata through reparse,
+rejected operational tool changes, no M6 on the wire, and EOF tool shutdown.
+
+One startup M6 with a declared T number becomes explicit manual tool setup.
+The job panel names the tool to install, and the existing setup checkbox is
+still required before Start. GRBL receives the T metadata but never M6.
+Later/repeated M6, multiple tools, prior motion/output activation, missing
+T, and mixed command blocks are rejected. Original source and line numbers
+survive normalization and the controller's fresh-position reparse.
+
+The supplied Moe Fitter Tag.nc parses completely: 278274 commands and
+278265 segments, T1 manual setup, estimated duration 00:55:01.1191993.
+It was imported through the packaged app's file dialog and visually checked
+in isometric and Top views. The supplied Butterfly V2.nc still parses fully
+with 297889 commands and 297880 segments. User files remain outside the repo.
+No physical serial port or CNC hardware was used.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 4 - cube hover and rotation (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v4/MillBeam.exe

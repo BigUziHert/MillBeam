@@ -25,13 +25,15 @@ public sealed class GCodeProgram
     public bool UsesInches { get; }
     /// <summary>The optional single tool number declared by the file. GRBL tracks this value without changing tools.</summary>
     public int? ToolNumber { get; }
+    /// <summary>An initial M6 was converted into manual tool setup before starting; it is never sent to GRBL.</summary>
+    public bool RequiresInitialToolSetup { get; }
     /// <summary>The import preview has an assumed initial origin; reparse with the actual work position before running.</summary>
     public bool RequiresStartPosition { get; }
     public bool HasMotion => Segments.Count > 0;
 
     internal GCodeProgram(string name, string sourceText, List<GCodeLine> lines, List<ToolpathSegment> segments,
         AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition,
-        int? toolNumber, List<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition)
+        int? toolNumber, bool requiresInitialToolSetup, List<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition)
     {
         Name = name;
         SourceText = sourceText;
@@ -43,6 +45,7 @@ public sealed class GCodeProgram
         UsesInches = usesInches;
         RequiresStartPosition = requiresStartPosition;
         ToolNumber = toolNumber;
+        RequiresInitialToolSetup = requiresInitialToolSetup;
         _previewIntervals = previewIntervals.ToArray();
         _startPosition = startPosition;
         _endPosition = endPosition;
@@ -75,7 +78,8 @@ public sealed class GCodeProgram
 
 /// <summary>
 /// Validates the deliberately limited GRBL subset used by file jobs. Unsupported words are rejected rather than
-/// omitted. Comments and line numbers are removed from transmitted commands; source line numbers remain available.
+/// omitted. One validated initial M6 becomes manual tool setup before starting instead of a GRBL command.
+/// Comments and line numbers are removed from transmitted commands; source line numbers remain available.
 /// </summary>
 public static class GCodeParser
 {
@@ -106,6 +110,7 @@ public static class GCodeParser
         int? selectedTool = null;
         double? feed = null;
         bool speedSet = false, usedInches = false, ended = false, requiresStart = false;
+        bool requiresInitialToolSetup = false, motionStarted = false, outputEverEnabled = false;
         bool knownX = startPosition is not null, knownY = knownX;
         double seconds = 0;
         int sourceLine = 0;
@@ -152,7 +157,7 @@ public static class GCodeParser
             var values = new Dictionary<char, double>();
             var groups = new HashSet<string>();
             var canonical = new StringBuilder();
-            bool dwell = false, endProgram = false, enableOutput = false;
+            bool dwell = false, endProgram = false, enableOutput = false, enableCoolant = false, initialToolChange = false;
             int? explicitMotion = null;
 
             foreach (var word in words)
@@ -188,7 +193,8 @@ public static class GCodeParser
                     switch (value)
                     {
                         case 3: case 4: case 5: group = "spindle"; enableOutput = value != 5; break;
-                        case 8: case 9: group = "coolant"; break;
+                        case 8: case 9: group = "coolant"; enableCoolant = value == 8; break;
+                        case 6: group = "tool change"; initialToolChange = true; break;
                         case 2: case 30: group = "program end"; endProgram = true; break;
                         default: throw Error(sourceLine, $"M{word.Number} is not supported by file jobs.");
                     }
@@ -201,10 +207,8 @@ public static class GCodeParser
                     if (letter == 'N' && (value < 0 || value > 9_999_999 || value != Math.Truncate(value)))
                         throw Error(sourceLine, "N line numbers must be integers between 0 and 9999999.");
                 }
-                if (letter != 'N') canonical.Append(letter).Append(word.Number);
+                if (letter != 'N' && !(letter == 'M' && value == 6)) canonical.Append(letter).Append(word.Number);
             }
-            if (canonical.Length == 0) continue;
-            if (canonical.Length > 79) throw Error(sourceLine, "Command exceeds GRBL's 79-character line limit after comments and spaces are removed.");
             if (values.TryGetValue('T', out var tool))
             {
                 // GRBL retains T metadata (0..255) but has no automatic tool change command:
@@ -217,6 +221,24 @@ public static class GCodeParser
                     throw Error(sourceLine, "Declare the tool before the first move. Mid-job tool selection is not supported.");
                 selectedTool = (int)tool;
             }
+            if (initialToolChange)
+            {
+                if (requiresInitialToolSetup)
+                    throw Error(sourceLine, "Only one initial M6 is supported. Export later tool changes as separate files.");
+                if (motionStarted || outputEverEnabled)
+                    throw Error(sourceLine, "M6 is supported only for initial manual tool setup, before motion or enabling spindle/laser/coolant.");
+                if (selectedTool is null)
+                    throw Error(sourceLine, "Initial M6 requires a T tool number on the same or an earlier line.");
+                // Keep this conversion narrow and independent of word order. Even an output-off or modal
+                // command must be a separate block so M6 never hides another operation's sequencing.
+                if (words.Any(word => word.Letter is not ('N' or 'T') && !(word.Letter == 'M' && word.Value == 6)))
+                    throw Error(sourceLine, "Initial M6 can share a block only with T and N words. Put other commands on separate lines.");
+                requiresInitialToolSetup = true;
+            }
+            // A separate M6 line becomes setup metadata only, but it must be validated before being omitted.
+            if (canonical.Length == 0) continue;
+            if (canonical.Length > 79) throw Error(sourceLine, "Command exceeds GRBL's 79-character line limit after comments and spaces are removed.");
+            outputEverEnabled |= enableOutput || enableCoolant;
             if (values.TryGetValue('S', out var speed))
             {
                 if (speed < 0 || speed > 1_000_000) throw Error(sourceLine, "S output speed must be between 0 and 1000000.");
@@ -232,6 +254,7 @@ public static class GCodeParser
 
             bool hasAxes = values.ContainsKey('X') || values.ContainsKey('Y') || values.ContainsKey('Z');
             bool hasArc = values.ContainsKey('I') || values.ContainsKey('J') || values.ContainsKey('R');
+            motionStarted |= hasAxes || hasArc || explicitMotion is 0 or 1 or 2 or 3;
             if (dwell)
             {
                 if (hasAxes || hasArc || explicitMotion is not null) throw Error(sourceLine, "G4 dwell cannot share a block with motion.");
@@ -312,7 +335,7 @@ public static class GCodeParser
         }
         if (lines.Count == 0) throw new FormatException("The file contains no executable G-code.");
         return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum ?? position, maximum ?? position,
-            seconds, usedInches, requiresStart, selectedTool, previewIntervals, initialPosition, position);
+            seconds, usedInches, requiresStart, selectedTool, requiresInitialToolSetup, previewIntervals, initialPosition, position);
     }
 
     private static string RemoveComments(string raw, int sourceLine)
