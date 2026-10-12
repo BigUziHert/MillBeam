@@ -512,12 +512,12 @@ public sealed partial class ToolpathViewer : FrameworkElement
     {
         if (!double.IsFinite(horizontalPixels) || !double.IsFinite(verticalPixels)) return;
         BeginPointerOrbit();
-        double radiansPerPixel = 0.00225 * (_zoom > 1 ? 1.35 : 1) / Math.Sqrt(Math.Max(1, _zoom));
+        double radiansPerPixel = 0.0028125 * (_zoom > 1 ? 1.35 : 1) / Math.Sqrt(Math.Max(1, _zoom));
         if (_orbitFocusPending)
         {
             MarkInteractiveRender();
             _pendingOrbitHorizontal = WrapAngle(_pendingOrbitHorizontal + horizontalPixels * radiansPerPixel);
-            _pendingOrbitPitch = Math.Clamp(_pendingOrbitPitch + verticalPixels * radiansPerPixel, -Math.PI / 2, Math.PI / 2);
+            _pendingOrbitPitch = WrapAngle(_pendingOrbitPitch + verticalPixels * radiansPerPixel);
             return;
         }
         OrbitInteractive(horizontalPixels * radiansPerPixel, verticalPixels * radiansPerPixel);

@@ -136,11 +136,11 @@ public sealed partial class ToolpathViewer
     {
         if (!double.IsFinite(horizontal) || !double.IsFinite(vertical)) return;
         RecenterOnViewport();
-        // Heading always rotates around world Z. Elevation stops at the poles,
-        // while its heading remains defined even when the eye is exactly above
-        // or below the project. Dragging back therefore cannot flip the view.
+        // Keep heading and the camera basis continuous through Top/Bottom.
+        // Wrapping a full turn preserves orientation without clamping pitch or
+        // rebuilding an upright view that would snap as it crosses a pole.
         _orbitHeading = WrapAngle(_orbitHeading - horizontal);
-        _orbitPitch = Math.Clamp(_orbitPitch + vertical, -Math.PI / 2, Math.PI / 2);
+        _orbitPitch = WrapAngle(_orbitPitch + vertical);
         ApplyOrbitOrientation();
     }
 
@@ -155,8 +155,8 @@ public sealed partial class ToolpathViewer
     {
         RecenterOnViewport();
         // Cube arrows select a neighboring face using the displayed screen
-        // axes, including at Top/Bottom. They are discrete view selections,
-        // rather than constrained drag steps that could stop at the pole.
+        // axes, including at Top/Bottom. These discrete selections restore
+        // the upright orientation of the chosen face.
         var direction = _cameraDirection * Math.Cos(angle)
             + Vector3D.CrossProduct(axis, _cameraDirection) * Math.Sin(angle)
             + axis * Vector3D.DotProduct(axis, _cameraDirection) * (1 - Math.Cos(angle));
@@ -168,11 +168,11 @@ public sealed partial class ToolpathViewer
         double sinHeading = Math.Sin(_orbitHeading), cosHeading = Math.Cos(_orbitHeading);
         double sinPitch = Math.Sin(_orbitPitch), cosPitch = Math.Cos(_orbitPitch);
         _cameraDirection = Unit(new Vector3D(sinHeading * cosPitch, -cosHeading * cosPitch, sinPitch));
-        var uprightRight = new Vector3D(cosHeading, sinHeading, 0);
-        var uprightUp = new Vector3D(-sinHeading * sinPitch, cosHeading * sinPitch, cosPitch);
+        var orbitRight = new Vector3D(cosHeading, sinHeading, 0);
+        var orbitUp = new Vector3D(-sinHeading * sinPitch, cosHeading * sinPitch, cosPitch);
         // Only an explicit roll control changes roll; ordinary mixed dragging
         // cannot accumulate it. Rebuilding this basis also prevents drift.
-        _cameraRight = Unit(uprightRight * Math.Cos(_orbitRoll) + uprightUp * Math.Sin(_orbitRoll));
+        _cameraRight = Unit(orbitRight * Math.Cos(_orbitRoll) + orbitUp * Math.Sin(_orbitRoll));
         _cameraUp = Unit(Vector3D.CrossProduct(_cameraDirection, _cameraRight));
         InvalidateGeometry();
     }

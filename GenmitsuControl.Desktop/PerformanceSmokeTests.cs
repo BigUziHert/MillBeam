@@ -234,9 +234,9 @@ public partial class MainWindow
                 double normalHeading = viewer.OrbitHeading, normalPitch = viewer.OrbitPitch;
                 viewer.OrbitPointer(4, 2);
                 double normalZoomAngle = Vector3D.AngleBetween(normalZoomDirection, viewer.CameraDirection);
-                Check(Math.Abs(viewer.OrbitHeading - normalHeading + .009) < 1e-12
-                    && Math.Abs(viewer.OrbitPitch - normalPitch - .0045) < 1e-12,
-                    name + ": pointer orbit uses the requested slower 0.00225-radian-per-pixel base gain");
+                Check(Math.Abs(viewer.OrbitHeading - normalHeading + .01125) < 1e-12
+                    && Math.Abs(viewer.OrbitPitch - normalPitch - .005625) < 1e-12,
+                    name + ": pointer orbit uses the 25-percent-faster 0.0028125-radian-per-pixel base gain");
                 viewer.EndPointerOrbit();
                 viewer.SetView("ISO"); viewer.ZoomInteractive(25);
                 viewer.EndInteractiveRender(); Capture();
@@ -250,6 +250,7 @@ public partial class MainWindow
                 await ValidateCloseOrbit("ISO", 24, .7);
                 await ValidateCloseOrbit("TOP", 24, -.7);
                 await ValidateGeometryOrbitFocus();
+                await ValidateFullTurnOrbit();
             }
 
             // These pans put the complete project far outside the viewport. An
@@ -377,6 +378,68 @@ public partial class MainWindow
                     finalPixelError = viewer.RenderPixelError, finalSegments = viewer.RenderedSegmentCount });
             }
 
+            async Task ValidateFullTurnOrbit()
+            {
+                foreach (double zoom in new[] { 1d, 25d })
+                foreach (int sign in new[] { -1, 1 })
+                {
+                    string face = sign < 0 ? "BOTTOM" : "TOP";
+                    viewer.SetView(face); viewer.ZoomInteractive(zoom); Capture();
+                    var initialDirection = viewer.CameraDirection;
+                    var initialRight = viewer.CameraRight;
+                    var initialUp = viewer.CameraUp;
+                    const int steps = 32;
+                    double angle = Math.PI * 2 / steps;
+                    double gain = zoom == 1 ? .0028125 : .000759375;
+                    double pixels = sign * angle / gain;
+
+                    // The first outward drag must survive both a pending source
+                    // frame and release before that frame resolves the pivot.
+                    viewer.BeginPointerOrbit(); viewer.OrbitPointer(0, pixels);
+                    Require(viewer.OrbitFocusPending, "pole crossing begins while the selected face is rendering");
+                    viewer.EndPointerOrbit(); Capture();
+                    await viewer.WaitForRenderAsync(); Capture();
+                    Check(!viewer.OrbitFocusPending && viewer.CameraDirection.Y > 0
+                        && Math.Abs(Vector3D.DotProduct(initialDirection, viewer.CameraDirection) - Math.Cos(angle)) < 1e-9
+                        && viewer.CameraUp.Z < 0 && (viewer.CameraRight - initialRight).Length < 1e-9,
+                        name + $": {face} at {zoom}x continues toward Back after an early-released pending drag");
+                    ValidateDisplayedScene();
+
+                    viewer.BeginPointerOrbit();
+                    Require(!viewer.OrbitFocusPending, "full turn uses the settled pole-crossing frame");
+                    var pivot = viewer.OrbitCenter;
+                    double maximumPivotError = 0;
+                    for (int step = 1; step < steps; step++)
+                    {
+                        var previousDirection = viewer.CameraDirection;
+                        var previousUp = viewer.CameraUp;
+                        viewer.OrbitPointer(0, pixels);
+                        ValidateCameraBasis();
+                        Require(Math.Abs(Vector3D.AngleBetween(previousDirection, viewer.CameraDirection) - 360d / steps) < 1e-7
+                            && Math.Abs(Vector3D.AngleBetween(previousUp, viewer.CameraUp) - 360d / steps) < 1e-7
+                            && (viewer.CameraRight - initialRight).Length < 1e-9 && viewer.OrbitCenter == pivot,
+                            "every full-turn step advances smoothly without a pole clamp, basis flip or pivot change");
+                        if (step % 8 == 7)
+                        {
+                            Capture(); ValidateDisplayedScene();
+                            await viewer.WaitForRenderAsync(); Capture(); ValidateDisplayedScene();
+                            maximumPivotError = Math.Max(maximumPivotError,
+                                (viewer.ProjectDisplayedPoint(pivot) - new Point(viewer.ActualWidth / 2, viewer.ActualHeight / 2)).Length);
+                            if (zoom == 25 && sign < 0 && step < steps - 1)
+                                SaveCloseScreenshot($"bottom-through-{(step + 1) * 360 / steps}-degrees");
+                        }
+                        await Task.Delay(16);
+                    }
+                    viewer.EndPointerOrbit(); Capture();
+                    await viewer.WaitForRenderAsync(); Capture(); ValidateDisplayedScene();
+                    Check((viewer.CameraDirection - initialDirection).Length < 1e-9
+                        && (viewer.CameraUp - initialUp).Length < 1e-9 && viewer.OrbitRoll == 0
+                        && maximumPivotError < 1e-5 && viewer.OrbitCenter == pivot,
+                        name + $": {face} at {zoom}x completes 360 degrees with a stable centered pivot and synchronized grid");
+                    SaveCloseScreenshot($"full-turn-{face.ToLowerInvariant()}-{zoom}x");
+                }
+            }
+
             async Task ValidateGeometryOrbitFocus()
             {
                 // Starting while a new camera is rendering must keep pointer input
@@ -400,8 +463,8 @@ public partial class MainWindow
                 Require(viewer.OrbitFocusPending, "release-before-focus check starts with unresolved depth");
                 Capture(); await viewer.WaitForRenderAsync(); Capture();
                 Check(!viewer.OrbitFocusPending && !viewer.RenderPending
-                    && Math.Abs(viewer.OrbitHeading - releasedHeading + 18 * .0006075) < 1e-9
-                    && Math.Abs(viewer.OrbitPitch - releasedPitch - 8 * .0006075) < 1e-9,
+                    && Math.Abs(viewer.OrbitHeading - releasedHeading + 18 * .000759375) < 1e-9
+                    && Math.Abs(viewer.OrbitPitch - releasedPitch - 8 * .000759375) < 1e-9,
                     name + ": releasing before focus resolves retains queued pointer motion exactly once");
 
                 viewer.SetView("BACK"); viewer.ZoomInteractive(25); Capture();
@@ -528,9 +591,8 @@ public partial class MainWindow
                     && Math.Abs(Vector3D.DotProduct(right, up)) < 1e-9
                     && (Vector3D.CrossProduct(right, up) - direction).Length < 1e-9,
                     "interactive camera basis stays finite, orthonormal and right-handed");
-                Require(Math.Abs(viewer.OrbitPitch) <= Math.PI / 2 + 1e-12
-                    && (Math.Abs(viewer.OrbitRoll) > 1e-9 || up.Z >= -1e-9),
-                    "ordinary orbit remains upright and cannot pitch through a pole");
+                Require(double.IsFinite(viewer.OrbitPitch) && Math.Abs(viewer.OrbitPitch) <= Math.PI + 1e-12,
+                    "orbit pitch wraps full turns while retaining a finite camera basis");
             }
 
             void ValidateDisplayedScene()

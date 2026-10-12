@@ -1,3 +1,27 @@
+G-code workspace revision 11 - continuous full-turn orbit (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v11/MillBeam.exe
+
+Pointer orbit is 25 percent faster at every zoom level than revision 10.
+Base sensitivity is 0.0028125 radians per logical pixel; the existing close-up
+multiplier and sqrt(zoom) scaling remain. Vertical dragging now continues
+through Top/Bottom and wraps complete turns without clamping or resetting
+the camera's up direction. The pending-render input path also wraps pitch,
+including gestures released before their geometry-based pivot resolves.
+
+Release publish succeeded without warnings/errors. The exact package passed
+118 performance checks using Finishing.nc and the generated two-million-move,
+roughly 12-hour job, plus all 1943 job UI checks. Camera checks cover smooth
+pole crossings, reverse motion, repeated full turns, and preserved explicit
+roll. Real-file pointer tests complete 360 degrees starting at both Top and
+Bottom at 1x and 25x, including early release while rendering, with centered
+pivots and synchronized grid projection. Inspected screenshots show the
+Back view reached beyond Bottom and the completed return to Bottom.
+Evidence: ui-test-results/gcode-v11/performance and gcode-v11/job-ui.
+No physical CNC or user G-code was changed.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 10 - close-up orbit speed adjustment (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v10/MillBeam.exe
