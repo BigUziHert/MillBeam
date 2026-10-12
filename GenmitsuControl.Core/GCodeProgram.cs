@@ -1,0 +1,366 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text;
+
+namespace GenmitsuControl.Core;
+
+public sealed record GCodeLine(int SourceLine, string Command);
+public sealed record ToolpathSegment(AxisPosition Start, AxisPosition End, bool Rapid, int SourceLine);
+
+/// <summary>A validated GRBL program. All geometry is in millimetres; this is a toolpath, not a stock-removal simulation.</summary>
+public sealed class GCodeProgram
+{
+    public string Name { get; }
+    public string SourceText { get; }
+    public IReadOnlyList<GCodeLine> Lines { get; }
+    public IReadOnlyList<ToolpathSegment> Segments { get; }
+    public AxisPosition Min { get; }
+    public AxisPosition Max { get; }
+    /// <summary>Constant-speed estimate, including dwell. Rapids assume 1000 mm/min; acceleration is not modeled.</summary>
+    public TimeSpan EstimatedDuration { get; }
+    public bool UsesInches { get; }
+    /// <summary>The import preview has an assumed initial origin; reparse with the actual work position before running.</summary>
+    public bool RequiresStartPosition { get; }
+    public bool HasMotion => Segments.Count > 0;
+
+    internal GCodeProgram(string name, string sourceText, List<GCodeLine> lines, List<ToolpathSegment> segments,
+        AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition)
+    {
+        Name = name;
+        SourceText = sourceText;
+        Lines = new ReadOnlyCollection<GCodeLine>(lines.ToArray());
+        Segments = new ReadOnlyCollection<ToolpathSegment>(segments.ToArray());
+        Min = min;
+        Max = max;
+        EstimatedDuration = TimeSpan.FromSeconds(seconds);
+        UsesInches = usesInches;
+        RequiresStartPosition = requiresStartPosition;
+    }
+}
+
+/// <summary>
+/// Validates the deliberately limited GRBL subset used by file jobs. Unsupported words are rejected rather than
+/// omitted. Comments and line numbers are removed from transmitted commands; source line numbers remain available.
+/// </summary>
+public static class GCodeParser
+{
+    public const int MaximumFileCharacters = 8 * 1024 * 1024;
+    public const int MaximumSourceLines = 100_000;
+    public const int MaximumSegments = 150_000;
+    private const double MaximumCoordinate = 1_000_000;
+    private const double RapidMillimetersPerMinute = 1000;
+    private const double TwoPi = 2 * Math.PI;
+
+    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentNullException.ThrowIfNull(fileName);
+        if (text.Length > MaximumFileCharacters)
+            throw new FormatException("The G-code file exceeds the 8 MB text limit.");
+        if (startPosition is not null && !ValidPosition(startPosition))
+            throw new ArgumentOutOfRangeException(nameof(startPosition), "Starting coordinates must be finite and within ±1,000,000 mm.");
+
+        var lines = new List<GCodeLine>();
+        var segments = new List<ToolpathSegment>();
+        var position = startPosition ?? new AxisPosition(0, 0, 0);
+        AxisPosition? minimum = null, maximum = null;
+        bool? inches = null, absolute = null;
+        int? motion = null;
+        double? feed = null;
+        bool speedSet = false, usedInches = false, ended = false, requiresStart = false;
+        bool knownX = startPosition is not null, knownY = knownX;
+        double seconds = 0;
+        int sourceLine = 0;
+
+        void Include(AxisPosition p)
+        {
+            minimum = minimum is null ? p : new(Math.Min(minimum.X, p.X), Math.Min(minimum.Y, p.Y), Math.Min(minimum.Z, p.Z));
+            maximum = maximum is null ? p : new(Math.Max(maximum.X, p.X), Math.Max(maximum.Y, p.Y), Math.Max(maximum.Z, p.Z));
+        }
+
+        void AddSegment(AxisPosition end, bool rapid)
+        {
+            if (segments.Count >= MaximumSegments)
+                throw Error(sourceLine, $"Toolpath exceeds the {MaximumSegments:N0} segment limit.");
+            if (!ValidPosition(end)) throw Error(sourceLine, "Coordinates must stay within ±1,000,000 mm.");
+            Include(position);
+            Include(end);
+            segments.Add(new(position, end, rapid, sourceLine));
+            position = end;
+        }
+
+        using var reader = new StringReader(text);
+        string? raw;
+        while ((raw = reader.ReadLine()) is not null)
+        {
+            sourceLine++;
+            if (sourceLine > MaximumSourceLines) throw Error(sourceLine, "File exceeds 100,000 source lines.");
+            if (raw.Length > 4096) throw Error(sourceLine, "Source line exceeds 4096 characters.");
+            var code = RemoveComments(raw, sourceLine).Trim();
+            if (code.Length == 0 || code == "%") continue;
+            if (ended) throw Error(sourceLine, "Commands after M2/M30 are not supported. Remove the trailing commands.");
+            var words = ReadWords(code, sourceLine);
+            var values = new Dictionary<char, double>();
+            var groups = new HashSet<string>();
+            var canonical = new StringBuilder();
+            bool dwell = false, endProgram = false, enableOutput = false;
+            int? explicitMotion = null;
+
+            foreach (var word in words)
+            {
+                var letter = word.Letter;
+                var value = word.Value;
+                if (letter == 'G')
+                {
+                    if (value != Math.Truncate(value)) throw Error(sourceLine, $"G{word.Number} is not supported.");
+                    string group;
+                    switch (value)
+                    {
+                        case 0: case 1: case 2: case 3:
+                            group = "motion"; explicitMotion = motion = (int)value; break;
+                        case 4: group = "non-modal"; dwell = true; break;
+                        case 17: group = "plane"; break;
+                        case 20: case 21: group = "units"; inches = value == 20; usedInches |= inches.Value; break;
+                        case 90: case 91: group = "distance"; absolute = value == 90; break;
+                        case 94: group = "feed mode"; break;
+                        case 54: group = "work coordinates"; break;
+                        case 40: case 49: case 80:
+                            if (segments.Count > 0) throw Error(sourceLine, $"G{value:0} cancellation is supported only before the first move.");
+                            group = value == 40 ? "cutter compensation" : value == 49 ? "tool offset" : "motion";
+                            if (value == 80) explicitMotion = motion = 80;
+                            break;
+                        default: throw Error(sourceLine, $"G{word.Number} is not supported by file jobs.");
+                    }
+                    if (!groups.Add(group)) throw Error(sourceLine, $"Conflicting G codes in the {group} group.");
+                }
+                else if (letter == 'M')
+                {
+                    string group;
+                    switch (value)
+                    {
+                        case 3: case 4: case 5: group = "spindle"; enableOutput = value != 5; break;
+                        case 8: case 9: group = "coolant"; break;
+                        case 2: case 30: group = "program end"; endProgram = true; break;
+                        default: throw Error(sourceLine, $"M{word.Number} is not supported by file jobs.");
+                    }
+                    if (!groups.Add(group)) throw Error(sourceLine, $"Conflicting M codes in the {group} group.");
+                }
+                else
+                {
+                    if (!"XYZIJRFSNP".Contains(letter)) throw Error(sourceLine, $"The {letter} word is not supported by file jobs.");
+                    if (!values.TryAdd(letter, value)) throw Error(sourceLine, $"Duplicate {letter} word.");
+                    if (letter == 'N' && (value < 0 || value > 9_999_999 || value != Math.Truncate(value)))
+                        throw Error(sourceLine, "N line numbers must be integers between 0 and 9999999.");
+                }
+                if (letter != 'N') canonical.Append(letter).Append(word.Number);
+            }
+            if (canonical.Length == 0) continue;
+            if (canonical.Length > 79) throw Error(sourceLine, "Command exceeds GRBL's 79-character line limit after comments and spaces are removed.");
+            if (values.TryGetValue('S', out var speed))
+            {
+                if (speed < 0 || speed > 1_000_000) throw Error(sourceLine, "S output speed must be between 0 and 1000000.");
+                speedSet = true;
+            }
+            if (enableOutput && !speedSet) throw Error(sourceLine, "Set an explicit S output speed before or with M3/M4.");
+            if (values.TryGetValue('F', out var requestedFeed))
+            {
+                if (inches is null) throw Error(sourceLine, "Declare units with G20 or G21 before setting F.");
+                feed = requestedFeed * (inches.Value ? 25.4 : 1);
+                if (feed <= 0 || feed > 1_000_000) throw Error(sourceLine, "F feed rate must be positive and at most 1000000 mm/min.");
+            }
+
+            bool hasAxes = values.ContainsKey('X') || values.ContainsKey('Y') || values.ContainsKey('Z');
+            bool hasArc = values.ContainsKey('I') || values.ContainsKey('J') || values.ContainsKey('R');
+            if (dwell)
+            {
+                if (hasAxes || hasArc || explicitMotion is not null) throw Error(sourceLine, "G4 dwell cannot share a block with motion.");
+                if (!values.TryGetValue('P', out var delay) || delay < 0 || delay > 86400)
+                    throw Error(sourceLine, "G4 requires P seconds between 0 and 86400.");
+                seconds += delay;
+            }
+            else if (values.ContainsKey('P')) throw Error(sourceLine, "P is supported only with G4 dwell.");
+
+            if (hasAxes || hasArc)
+            {
+                if (inches is null || absolute is null)
+                    throw Error(sourceLine, "Declare units (G20/G21) and positioning (G90/G91) before the first move.");
+                if (motion is null or 80) throw Error(sourceLine, "Specify G0, G1, G2 or G3 before axis movement.");
+                if (motion != 0 && feed is null) throw Error(sourceLine, "Set an explicit positive F feed rate before cutting moves.");
+                double scale = inches.Value ? 25.4 : 1;
+                double Destination(char axis, double current) => values.TryGetValue(axis, out var value)
+                    ? (absolute.Value ? 0 : current) + value * scale : current;
+                var target = new AxisPosition(Destination('X', position.X), Destination('Y', position.Y), Destination('Z', position.Z));
+                if (!ValidPosition(target)) throw Error(sourceLine, "Coordinates must stay within ±1,000,000 mm.");
+                requiresStart |= startPosition is null;
+
+                if (motion is 0 or 1)
+                {
+                    if (hasArc) throw Error(sourceLine, "I, J and R are only supported with G2/G3 arcs.");
+                    var length = Distance(position, target);
+                    AddSegment(target, motion == 0);
+                    seconds += length / (motion == 0 ? RapidMillimetersPerMinute : feed!.Value) * 60;
+                }
+                else
+                {
+                    if (!knownX || !knownY)
+                        throw Error(sourceLine, "The arc start is unknown. First position X and Y in G90, or supply a known starting work position.");
+                    if (!hasArc) throw Error(sourceLine, "G2/G3 requires I/J center offsets or an R radius.");
+                    var arcStart = position;
+                    var arc = CalculateArc(position, target, values, scale, motion == 2, sourceLine);
+                    // Bounds include the exact cardinal extrema, which may fall between preview segments.
+                    for (int cardinal = 0; cardinal < 4; cardinal++)
+                    {
+                        double angle = cardinal * Math.PI / 2;
+                        double offset = motion == 2 ? arc.StartAngle - angle : angle - arc.StartAngle;
+                        offset = (offset % TwoPi + TwoPi) % TwoPi;
+                        if (offset <= arc.Sweep + 1e-12)
+                        {
+                            var extreme = new AxisPosition(arc.CenterX + arc.Radius * Math.Cos(angle),
+                                arc.CenterY + arc.Radius * Math.Sin(angle), arcStart.Z + (target.Z - arcStart.Z) * offset / arc.Sweep);
+                            if (!ValidPosition(extreme)) throw Error(sourceLine, "Arc exceeds the ±1,000,000 mm coordinate limit.");
+                            Include(extreme);
+                        }
+                    }
+                    // At most 5 degrees per segment, tightened to a 0.1 mm chord error for larger radii.
+                    var angleStep = Math.Min(Math.PI / 36, 2 * Math.Acos(Math.Clamp(1 - 0.1 / arc.Radius, -1, 1)));
+                    var count = Math.Max(1, (int)Math.Ceiling(arc.Sweep / angleStep));
+                    if (count > MaximumSegments - segments.Count)
+                        throw Error(sourceLine, $"Arc exceeds the {MaximumSegments:N0} toolpath segment limit.");
+                    for (int i = 1; i <= count; i++)
+                    {
+                        double progress = (double)i / count;
+                        double angle = arc.StartAngle + (motion == 2 ? -1 : 1) * arc.Sweep * progress;
+                        var end = i == count ? target : new AxisPosition(arc.CenterX + arc.Radius * Math.Cos(angle),
+                            arc.CenterY + arc.Radius * Math.Sin(angle), arcStart.Z + (target.Z - arcStart.Z) * progress);
+                        AddSegment(end, false);
+                    }
+                    seconds += Math.Sqrt(Math.Pow(arc.Radius * arc.Sweep, 2) + Math.Pow(target.Z - arcStart.Z, 2)) / feed!.Value * 60;
+                }
+                if (absolute.Value)
+                {
+                    knownX |= values.ContainsKey('X');
+                    knownY |= values.ContainsKey('Y');
+                }
+            }
+            else if (explicitMotion is 2 or 3) throw Error(sourceLine, "G2/G3 requires an arc definition on the same line.");
+
+            if (!double.IsFinite(seconds) || seconds > TimeSpan.MaxValue.TotalSeconds - 1)
+                throw Error(sourceLine, "Estimated duration is too large.");
+            lines.Add(new(sourceLine, canonical.ToString()));
+            ended = endProgram;
+        }
+        if (lines.Count == 0) throw new FormatException("The file contains no executable G-code.");
+        return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum ?? position, maximum ?? position,
+            seconds, usedInches, requiresStart);
+    }
+
+    private static string RemoveComments(string raw, int sourceLine)
+    {
+        var result = new StringBuilder();
+        bool comment = false;
+        foreach (char ch in raw)
+        {
+            if (ch == ';' && !comment) break;
+            if (ch == '(')
+            {
+                if (comment) throw Error(sourceLine, "Nested parentheses in comments are not supported.");
+                comment = true;
+            }
+            else if (ch == ')')
+            {
+                if (!comment) throw Error(sourceLine, "Unexpected closing comment parenthesis.");
+                comment = false;
+            }
+            else if (!comment) result.Append(ch);
+        }
+        if (comment) throw Error(sourceLine, "Unclosed parenthesis comment.");
+        return result.ToString();
+    }
+
+    private sealed record Word(char Letter, string Number, double Value);
+
+    private static List<Word> ReadWords(string code, int sourceLine)
+    {
+        var words = new List<Word>();
+        int index = 0;
+        while (index < code.Length)
+        {
+            if (char.IsWhiteSpace(code[index])) { index++; continue; }
+            char letter = char.ToUpperInvariant(code[index++]);
+            if (letter is < 'A' or > 'Z') throw Error(sourceLine, $"Unexpected character '{letter}'. Only plain G-code words are supported.");
+            while (index < code.Length && char.IsWhiteSpace(code[index])) index++;
+            int start = index;
+            if (index < code.Length && code[index] is '+' or '-') index++;
+            bool digit = false, dot = false;
+            while (index < code.Length)
+            {
+                char ch = code[index];
+                if (ch is >= '0' and <= '9') { digit = true; index++; }
+                else if (ch == '.' && !dot) { dot = true; index++; }
+                else break;
+            }
+            string number = code[start..index];
+            if (!digit || !double.TryParse(number, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                    CultureInfo.InvariantCulture, out double value) || !double.IsFinite(value))
+                throw Error(sourceLine, $"{letter} requires a finite decimal number (scientific notation is not supported).");
+            words.Add(new(letter, number, value));
+        }
+        return words;
+    }
+
+    private sealed record Arc(double CenterX, double CenterY, double Radius, double StartAngle, double Sweep);
+
+    private static Arc CalculateArc(AxisPosition start, AxisPosition end, Dictionary<char, double> words, double scale,
+        bool clockwise, int sourceLine)
+    {
+        bool radiusMode = words.TryGetValue('R', out double radiusWord);
+        bool centerMode = words.ContainsKey('I') || words.ContainsKey('J');
+        if (radiusMode && centerMode) throw Error(sourceLine, "An arc must use either R or I/J, not both.");
+        double centerX, centerY, radius;
+        if (radiusMode)
+        {
+            radius = Math.Abs(radiusWord * scale);
+            double dx = end.X - start.X, dy = end.Y - start.Y;
+            double chord = Math.Sqrt(dx * dx + dy * dy);
+            if (radius <= 0 || radius > MaximumCoordinate || chord < 1e-9 || chord > 2 * radius + 1e-7)
+                throw Error(sourceLine, "Invalid R arc radius or endpoints. Full circles require I/J.");
+            double offset = Math.Sqrt(Math.Max(0, radius * radius - chord * chord / 4));
+            centerX = (start.X + end.X) / 2 - dy / chord * offset;
+            centerY = (start.Y + end.Y) / 2 + dx / chord * offset;
+            double sweep = Sweep(start, end, centerX, centerY, clockwise);
+            if ((radiusWord >= 0 && sweep > Math.PI + 1e-9) || (radiusWord < 0 && sweep < Math.PI - 1e-9))
+            {
+                centerX = (start.X + end.X) / 2 + dy / chord * offset;
+                centerY = (start.Y + end.Y) / 2 - dx / chord * offset;
+            }
+        }
+        else
+        {
+            centerX = start.X + words.GetValueOrDefault('I') * scale;
+            centerY = start.Y + words.GetValueOrDefault('J') * scale;
+            radius = Math.Sqrt(Math.Pow(start.X - centerX, 2) + Math.Pow(start.Y - centerY, 2));
+            double endRadius = Math.Sqrt(Math.Pow(end.X - centerX, 2) + Math.Pow(end.Y - centerY, 2));
+            double difference = Math.Abs(endRadius - radius);
+            if (!centerMode || !double.IsFinite(radius) || radius <= 0 || radius > MaximumCoordinate ||
+                (difference > 0.005 && (difference > 0.5 || difference > 0.001 * radius)))
+                throw Error(sourceLine, "Invalid I/J arc: the center must have equal nonzero radii to the start and end.");
+        }
+        if (Math.Abs(centerX) > MaximumCoordinate || Math.Abs(centerY) > MaximumCoordinate)
+            throw Error(sourceLine, "Arc center exceeds the coordinate limit.");
+        return new(centerX, centerY, radius, Math.Atan2(start.Y - centerY, start.X - centerX),
+            Sweep(start, end, centerX, centerY, clockwise));
+    }
+
+    private static double Sweep(AxisPosition start, AxisPosition end, double x, double y, bool clockwise)
+    {
+        double from = Math.Atan2(start.Y - y, start.X - x), to = Math.Atan2(end.Y - y, end.X - x);
+        double result = clockwise ? from - to : to - from;
+        if (result <= 0) result += TwoPi;
+        return result;
+    }
+
+    private static bool ValidPosition(AxisPosition p) => double.IsFinite(p.X) && double.IsFinite(p.Y) && double.IsFinite(p.Z)
+        && Math.Abs(p.X) <= MaximumCoordinate && Math.Abs(p.Y) <= MaximumCoordinate && Math.Abs(p.Z) <= MaximumCoordinate;
+    private static double Distance(AxisPosition a, AxisPosition b) => Math.Sqrt(Math.Pow(b.X - a.X, 2) + Math.Pow(b.Y - a.Y, 2) + Math.Pow(b.Z - a.Z, 2));
+    private static FormatException Error(int sourceLine, string message) => new($"Line {sourceLine}: {message}");
+}

@@ -1,0 +1,220 @@
+using System.Collections.Concurrent;
+using System.Text;
+using GenmitsuControl.Core;
+
+namespace GenmitsuControl.Tests;
+
+internal static class JobTests
+{
+    public static async Task RunAsync()
+    {
+        await CompletesOnlyAfterIdleAsync();
+        await HoldsPendingAcknowledgementAndResumesAsync();
+        await StopDiscardsJobAndLateAcknowledgementAsync();
+        await ErrorAbortsWithoutContinuingAsync();
+        await LostAcknowledgementClosesSessionAsync();
+        await RejectsAmbiguousOriginAsync();
+        await FaultsAbortQueuedMotionAsync();
+    }
+
+    private static async Task CompletesOnlyAfterIdleAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.Inner.MotionDuration = TimeSpan.FromMilliseconds(180);
+            var program = Parse("G21 G90\nG0 X0 Y0 Z5\nG1 X4 Y3 F600\nG91 G1 X2 Z-1\nG90 G0 Z5\nM2");
+            var run = c.StartJobAsync(program);
+            await UntilAsync(() => c.Snapshot.State == "Run");
+            Check(!run.IsCompleted && c.Job.IsActive && !c.Snapshot.CanMutate, "Acknowledgement must not finish the job while movement is active.");
+            await run.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(c.Job.State == GCodeJobState.Completed && c.Snapshot.IsIdle && !c.Snapshot.Busy, "Expected completed Idle job.");
+            Check(c.Job.AcknowledgedLines == program.Lines.Count, "Every source command must be acknowledged.");
+            Position(c.Snapshot.WorkPosition, 6, 3, 5);
+            var commands = t.Commands.ToArray();
+            Check(commands.Last() == "M5 M9", "Job completion must synchronize tool and coolant off.");
+            foreach (var line in program.Lines) Check(commands.Count(x => x == line.Command) == 1, $"Line was skipped or replayed: {line.Command}");
+            Position(c.JobProgram!.Segments[0].Start, 10, 20, 5);
+        });
+    }
+
+    private static async Task HoldsPendingAcknowledgementAndResumesAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.Inner.MotionDuration = TimeSpan.FromMilliseconds(950);
+            var program = Parse("G21 G90\nG1 X20 F600\nG1 Y30\nG1 X25\nM5");
+            var run = c.StartJobAsync(program);
+            await UntilAsync(() => c.Snapshot.State == "Run" && t.Commands.Contains("G1Y30"));
+            Task? prematureResume = null;
+            bool checkingPause = true;
+            c.StateChanged += () =>
+            {
+                if (checkingPause && c.Job.State == GCodeJobState.Paused && prematureResume is null)
+                {
+                    Check(!c.Job.CanResume, "Resume became available before the pause operation completed.");
+                    prematureResume = c.ResumeJobAsync();
+                }
+            };
+            await c.PauseJobAsync();
+            checkingPause = false;
+            Check(prematureResume is not null, "The test did not observe pause confirmation.");
+            await ThrowsAsync(() => prematureResume!);
+            Check(!t.Realtime.Contains((byte)'~'), "Resume was sent before pause confirmation had completed.");
+            Check(c.Job.State == GCodeJobState.Paused && c.Snapshot.State == "Hold:0", "Pause must await confirmed Hold:0.");
+            var before = c.Snapshot.WorkPosition;
+            int sent = t.Commands.Count;
+            // Exceeds the normal acknowledgement timeout while a planner command
+            // remains pending, which is legitimate during feed hold.
+            await Task.Delay(700);
+            Check(c.Snapshot.Connected && !run.IsCompleted && c.Job.IsActive, "Feed hold must not trigger the ordinary command timeout.");
+            Check(t.Commands.Count == sent, "A source line was dispatched while paused.");
+            Position(c.Snapshot.WorkPosition, before!.X, before.Y, before.Z);
+            await ThrowsAsync(() => c.JogAsync('X', 1, 100));
+            await ThrowsAsync(() => c.SendConsoleAsync("G0 X100"));
+            await ThrowsAsync(() => c.SetWorkDatumAsync());
+            await ThrowsAsync(() => c.CancelJogAsync());
+            await c.ResumeJobAsync();
+            await run.WaitAsync(TimeSpan.FromSeconds(12));
+            Position(c.Snapshot.WorkPosition, 25, 30, 5);
+            Check(c.Job.State == GCodeJobState.Completed, "The explicitly resumed job did not finish.");
+            Check(t.Realtime.Count(x => x == (byte)'~') == 1, "Resume must issue one explicit cycle start.");
+        }, commandTimeout: TimeSpan.FromMilliseconds(250));
+    }
+
+    private static async Task StopDiscardsJobAndLateAcknowledgementAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.Inner.MotionDuration = TimeSpan.FromSeconds(2);
+            var run = c.StartJobAsync(Parse("G21 G90\nG1 X20 F600\nG1 Y30\nG1 X999"));
+            await UntilAsync(() => c.Snapshot.State == "Run");
+            await c.StopJobAsync();
+            await ThrowsAsync(() => run);
+            Check(c.Job.State == GCodeJobState.Stopped && !c.Snapshot.Connected, "Stop must discard the job and disconnect.");
+            Check(t.Realtime.Contains((byte)0x18), "Stop must reset the planner before closing.");
+            Check(!t.Commands.Contains("G1X999"), "Commands continued after Stop.");
+            t.Emit("ok");
+            Check(c.Job.State == GCodeJobState.Stopped, "A late acknowledgement changed a stopped job.");
+            await c.ConnectAsync();
+            await ThrowsAsync(() => c.ResumeJobAsync());
+            Check(!t.Commands.Contains("G1X999"), "Reconnect replayed the file.");
+        });
+    }
+
+    private static async Task ErrorAbortsWithoutContinuingAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.Inner.FailNextCommand = "G1 Y30";
+            await ThrowsAsync(() => c.StartJobAsync(Parse("G21 G90\nG1 X20 F600\nG1 Y30\nG1 X999")));
+            await UntilAsync(() => !c.Snapshot.Connected && !c.Snapshot.Busy);
+            Check(c.Job.State == GCodeJobState.Failed && t.Realtime.Contains((byte)0x18), "A rejected line must fail the job and reset queued motion.");
+            Check(!t.Commands.Contains("G1X999"), "Sender continued after an error.");
+        });
+    }
+
+    private static async Task LostAcknowledgementClosesSessionAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.Inner.IgnoreNextCommand = "G21 G90";
+            await ThrowsAsync(() => c.StartJobAsync(Parse("G21 G90\nG1 X20 F600")));
+            Check(c.Job.State == GCodeJobState.Failed && !c.Snapshot.Connected, "Lost acknowledgement must close the session.");
+            Check(!t.Commands.Contains("G1X20F600"), "Sender continued after a missing acknowledgement.");
+            t.Emit("ok");
+            Check(c.Job.State == GCodeJobState.Failed, "A late acknowledgement changed a failed job.");
+        }, commandTimeout: TimeSpan.FromMilliseconds(250));
+    }
+
+    private static async Task RejectsAmbiguousOriginAsync()
+    {
+        await WithController(async (c, t) =>
+        {
+            t.NonzeroToolOffset = true;
+            await ThrowsAsync(() => c.StartJobAsync(Parse("G21 G90\nG1 X20 F600")));
+            Check(c.Job.State == GCodeJobState.Failed && c.Snapshot.Connected, "Origin validation should fail before dispatch, keeping a synchronized session.");
+            Check(!t.Commands.Any(x => x.StartsWith("M5 M9 G21", StringComparison.Ordinal) || x == "G1X20F600"), "Motion/modal setup was sent with an ambiguous origin.");
+        });
+    }
+
+    private static async Task FaultsAbortQueuedMotionAsync()
+    {
+        foreach (string fault in new[] { "reset", "alarm", "disconnect" })
+        {
+            await WithController(async (c, t) =>
+            {
+                t.Inner.MotionDuration = TimeSpan.FromSeconds(2);
+                var run = c.StartJobAsync(Parse("G21 G90\nG1 X20 F600\nG1 Y30\nG1 X999"));
+                await UntilAsync(() => c.Snapshot.State == "Run");
+                if (fault == "reset") t.Emit("Grbl 1.1h ['$' for help]");
+                else if (fault == "alarm") t.Emit("ALARM:1");
+                else t.Inner.InjectFault();
+                await ThrowsAsync(() => run);
+                await UntilAsync(() => !c.Snapshot.Connected && !c.Snapshot.Busy);
+                Check(c.Job.State == GCodeJobState.Failed, $"{fault} did not invalidate the active job.");
+                Check(!t.Commands.Contains("G1X999"), $"{fault} allowed queued commands to continue.");
+                await ThrowsAsync(() => c.ResumeJobAsync());
+            });
+        }
+    }
+
+    private static GCodeProgram Parse(string text) => GCodeParser.Parse(text, "test.nc");
+
+    private static async Task WithController(Func<GrblController, RecordingTransport, Task> test, TimeSpan? commandTimeout = null)
+    {
+        var transport = new RecordingTransport();
+        await using var controller = new GrblController(transport, commandTimeout ?? TimeSpan.FromMilliseconds(500), TimeSpan.Zero);
+        await controller.ConnectAsync();
+        await test(controller, transport);
+    }
+
+    private static async Task UntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(12);
+        while (!condition())
+        {
+            if (DateTimeOffset.UtcNow >= deadline) throw new Exception("Timed out waiting for job test state.");
+            await Task.Delay(20);
+        }
+    }
+
+    private static async Task ThrowsAsync(Func<Task> action)
+    {
+        try { await action(); }
+        catch { return; }
+        throw new Exception("Expected the job operation to reject the request.");
+    }
+
+    private static void Position(AxisPosition? position, double x, double y, double z) =>
+        Check(position is not null && Math.Abs(position.X - x) < 0.002 && Math.Abs(position.Y - y) < 0.002 && Math.Abs(position.Z - z) < 0.002,
+            $"Unexpected position: {position}; expected {x}, {y}, {z}.");
+
+    private static void Check(bool success, string message) { if (!success) throw new Exception(message); }
+
+    private sealed class RecordingTransport : IGrblTransport
+    {
+        public SimulatedGrblTransport Inner { get; } = new();
+        public ConcurrentQueue<string> Commands { get; } = new();
+        public ConcurrentQueue<byte> Realtime { get; } = new();
+        public bool NonzeroToolOffset { get; set; }
+        public bool IsOpen => Inner.IsOpen;
+        public event Action<string>? LineReceived;
+        public event Action<Exception>? Faulted;
+
+        public RecordingTransport()
+        {
+            Inner.LineReceived += line => Emit(NonzeroToolOffset && line.StartsWith("[TLO:", StringComparison.Ordinal) ? "[TLO:2.000]" : line);
+            Inner.Faulted += error => Faulted?.Invoke(error);
+        }
+        public void Emit(string line) => LineReceived?.Invoke(line);
+        public Task OpenAsync(CancellationToken ct = default) => Inner.OpenAsync(ct);
+        public Task CloseAsync() => Inner.CloseAsync();
+        public ValueTask DisposeAsync() => Inner.DisposeAsync();
+        public Task WriteAsync(byte[] data, CancellationToken ct = default)
+        {
+            if (data.Length == 1) Realtime.Enqueue(data[0]);
+            else Commands.Enqueue(Encoding.ASCII.GetString(data).Trim());
+            return Inner.WriteAsync(data, ct);
+        }
+    }
+}

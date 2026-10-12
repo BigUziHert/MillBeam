@@ -1,3 +1,37 @@
+G-code workspace branch - validation record (2026-10-12)
+Branch: codex/gcode-workspace
+Platform: Windows x64; native WPF / .NET 8
+
+Release build and separate self-contained single-file package succeeded.
+Package: release/gcode-workspace/MillBeam.exe
+Controller regression runner: 78 passed, 0 failed, including new parser and
+job-streaming suites (arcs, units, invalid files, hold/resume, aborts, errors,
+late acknowledgements, connection loss, origin validation and completion).
+
+The exact packaged EXE passed scripts/ci-smoke.ps1:
+- Existing controller/UI regression: 274 checks.
+- G-code workspace UI: 1271 checks.
+- Shutdown: 31 checks.
+- Update dialog: 51 checks.
+
+Job UI checks cover offline import and playback, rendered view changes,
+source validation failures, simulator start/pause/resume/stop/reconnect,
+fresh Idle completion, actual final coordinates, competing-command locks,
+setup confirmation, stable action positions, expanded console and small
+windows. Numeric field glyphs and card/grid bounds are checked for clipping.
+Loaded, paused, compact and completed screenshots were visually inspected.
+The CI smoke script now includes the G-code workspace test.
+
+No physical serial port or CNC hardware was used. This verifies software
+behavior with fake/simulated transports, not physical machining performance,
+collision clearance, or emergency-stop behavior. The viewer displays a
+3D toolpath, not stock removal. The simulator interpolates arc endpoints;
+the preview tessellates the actual circular path.
+
+Historical release validation follows (the counts below describe earlier
+versions, not the G-code workspace changes).
+--------------------------------------------------------------------------
+
 MillBeam 1.5.0 - validation record
 Platform: Windows x64; native WPF / .NET 8
 

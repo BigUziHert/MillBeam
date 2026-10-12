@@ -9,7 +9,7 @@ namespace GenmitsuControl.Core;
 /// A GRBL 1.1 connection with one acknowledged command in flight. No motion or
 /// configuration writes are replayed after an error, reset, or lost connection.
 /// </summary>
-public sealed class GrblController : IAsyncDisposable
+public sealed partial class GrblController : IAsyncDisposable
 {
     private readonly IGrblTransport _transport;
     private readonly TimeSpan _commandTimeout;
@@ -462,6 +462,7 @@ public sealed class GrblController : IAsyncDisposable
         lock (_sync)
         {
             if (!_connected) throw new InvalidOperationException("Connect to the controller first.");
+            if (_job.IsActive) throw new InvalidOperationException("Use the job Pause or Stop controls while a file is running.");
             // Invalidate before waiting for the write lock so an in-flight
             // pause/resume cannot enqueue movement after Stop was pressed.
             ClearJogLocked();
@@ -481,8 +482,12 @@ public sealed class GrblController : IAsyncDisposable
     }
 
     /// <summary>Real-time GRBL soft reset. Not a physical emergency stop.</summary>
-    public Task StopAsync(CancellationToken ct = default) =>
-        TerminateAsync("Software stop sent; connection closed. Reconnect and check machine position before continuing. Use the physical emergency stop for an emergency.", true);
+    public Task StopAsync(CancellationToken ct = default)
+    {
+        lock (_sync)
+            if (_job.IsActive) _job = _job with { State = GCodeJobState.Stopped, Message = "Job stopped. Reconnect and check machine position before starting again." };
+        return TerminateAsync("Software stop sent; connection closed. Reconnect and check machine position before continuing. Use the physical emergency stop for an emergency.", true);
+    }
 
     public Task SendConsoleAsync(string command, CancellationToken ct = default)
     {
@@ -632,12 +637,16 @@ public sealed class GrblController : IAsyncDisposable
         WriteLog("Position report received; waiting for the controller's WCO before showing both coordinate systems.");
     }
 
-    private async Task<string[]> SendCommandAsync(string command, CancellationToken ct, TimeSpan? timeout = null, JogIntent? jog = null)
+    private async Task<string[]> SendCommandAsync(string command, CancellationToken ct, TimeSpan? timeout = null, JogIntent? jog = null, JobRun? job = null)
     {
         PendingCommand pending;
         long generation;
         lock (_sync)
         {
+            // A cancelled continuation from an old session must not reserve a
+            // pending slot in a newly connected session and then close it.
+            ct.ThrowIfCancellationRequested();
+            if (job is not null) RequireJobLocked(job);
             if (!_connected || !_transport.IsOpen) throw new InvalidOperationException("The serial connection is closed.");
             if (_pending is not null) throw new InvalidOperationException("An acknowledged command is already in flight.");
             pending = new PendingCommand(command);
@@ -647,6 +656,11 @@ public sealed class GrblController : IAsyncDisposable
         WriteLog($"> {command}");
         try
         {
+            if (job is not null)
+            {
+                await WriteJobCommandAsync(command, job, ct).ConfigureAwait(false);
+                return await WaitForJobAcknowledgementAsync(pending, job, ct).ConfigureAwait(false);
+            }
             await WriteBytesAsync(Encoding.ASCII.GetBytes(command + "\n"), ct, jog).ConfigureAwait(false);
             return await pending.Completion.Task.WaitAsync(timeout ?? _commandTimeout, ct).ConfigureAwait(false);
         }
@@ -677,6 +691,7 @@ public sealed class GrblController : IAsyncDisposable
     private async Task RequestStatusAsync(CancellationToken ct, bool tolerateHoming = false)
     {
         var waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        long generation = 0;
         await _statusGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -684,7 +699,9 @@ public sealed class GrblController : IAsyncDisposable
             if (delay > TimeSpan.Zero) await Task.Delay(delay, ct).ConfigureAwait(false);
             lock (_sync)
             {
+                ct.ThrowIfCancellationRequested();
                 if (!_connected) throw new InvalidOperationException("The serial connection is closed.");
+                generation = _generation;
                 _statusWaiters.Add(waiter);
             }
             _lastStatusRequest = DateTimeOffset.UtcNow;
@@ -702,7 +719,7 @@ public sealed class GrblController : IAsyncDisposable
             // GRBL's homing routine can suppress '?' responses. The dedicated
             // $H acknowledgement deadline remains active during this interval.
             lock (_sync) if (tolerateHoming && _homing) return;
-            await TerminateAsync("Controller status timed out. Operation incomplete; connection closed. Check the cable and reconnect.", false).ConfigureAwait(false);
+            if (IsCurrent(generation)) await TerminateAsync("Controller status timed out. Operation incomplete; connection closed. Check the cable and reconnect.", false).ConfigureAwait(false);
             throw new TimeoutException("The controller did not return a fresh status report.");
         }
         finally { lock (_sync) _statusWaiters.Remove(waiter); }
@@ -763,13 +780,14 @@ public sealed class GrblController : IAsyncDisposable
     {
         string line = raw.Trim();
         if (line.Length == 0) return;
-        bool startupReset = false;
+        bool startupReset = false, jobFault = false;
         lock (_sync)
         {
             if (!_connected) return;
             if (line.StartsWith('<') && line.EndsWith('>'))
             {
                 ParseStatusLocked(line);
+                jobFault = ValidateJobStatusLocked();
                 foreach (var waiter in _statusWaiters) waiter.TrySetResult(true);
                 _statusWaiters.Clear();
             }
@@ -785,6 +803,7 @@ public sealed class GrblController : IAsyncDisposable
                 else if (line.StartsWith("error:", StringComparison.OrdinalIgnoreCase))
                 {
                     ClearJogLocked();
+                    jobFault = FailActiveJobLocked($"Job rejected: {line}. No further lines will be sent.");
                     _pending?.Completion.TrySetException(new GrblCommandException(_pending.Command, line));
                 }
                 else if (line.StartsWith("ALARM:", StringComparison.OrdinalIgnoreCase))
@@ -794,6 +813,7 @@ public sealed class GrblController : IAsyncDisposable
                     _lastStatus = null;
                     _pending?.Completion.TrySetException(new GrblCommandException(_pending.Command, line));
                     _message = $"Controller {line}. Inspect the machine before continuing.";
+                    jobFault = FailActiveJobLocked(_message);
                 }
                 else _pending?.Lines.Add(line);
             }
@@ -801,6 +821,7 @@ public sealed class GrblController : IAsyncDisposable
         WriteLog($"< {line}");
         Changed();
         if (startupReset) _ = TerminateAsync("Unexpected controller reset. Operation incomplete; reconnect and check machine position.", false);
+        else if (jobFault) _ = TerminateAsync("Job interrupted by controller state or error. Reset sent; reconnect and check the machine before continuing.", true);
     }
 
     private void ParseDataLocked(string line)
@@ -960,6 +981,14 @@ public sealed class GrblController : IAsyncDisposable
             previousTermination = _terminating ? _terminationCompletion!.Task : null;
             if (previousTermination is null)
             {
+                // A file may already have filled GRBL's planner. Closing serial alone
+                // does not stop those moves; abort the planner before releasing it.
+                if (_jobRun is not null && (_job.IsActive || _jobRun.HasDispatched))
+                {
+                    sendReset = true;
+                    if (_job.IsActive) _job = _job with { State = GCodeJobState.Failed, Message = message };
+                    _jobRun = null;
+                }
                 completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 _terminationCompletion = completion;
                 _terminating = true;

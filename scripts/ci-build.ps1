@@ -45,7 +45,7 @@ $exe = Join-Path $publish 'MillBeam.exe'
 $builtVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 if ($builtVersion -cne $version) { throw "Executable version '$builtVersion' does not match '$version'." }
 
-# Both modes explicitly create simulated/test transports; they never open a
+# All smoke modes explicitly create simulated/test transports; they never open a
 # machine port. Exercise the exact executable that will be uploaded.
 & (Join-Path $PSScriptRoot 'ci-smoke.ps1') -Executable $exe -ResultsDirectory $results
 
@@ -58,6 +58,7 @@ foreach ($notice in @(@('LICENSE.txt', 'DOTNET-LICENSE.txt'), @('ThirdPartyNotic
     Copy-Item -LiteralPath (Join-Path $dotnetRoot $notice[0]) -Destination (Join-Path $portable $notice[1])
 }
 Copy-Item -LiteralPath (Join-Path $results 'ui/ui-smoke-results.txt') -Destination (Join-Path $portable 'UI-TEST-RESULTS.txt')
+Copy-Item -LiteralPath (Join-Path $results 'job-ui/job-ui-smoke-results.txt') -Destination (Join-Path $portable 'JOB-UI-TEST-RESULTS.txt')
 Copy-Item -LiteralPath (Join-Path $results 'shutdown/shutdown-smoke-results.txt') -Destination (Join-Path $portable 'SHUTDOWN-TEST-RESULTS.txt')
 Copy-Item -LiteralPath (Join-Path $results 'update-ui/update-ui-smoke-results.txt') -Destination (Join-Path $portable 'UPDATE-UI-TEST-RESULTS.txt')
 Copy-Item -LiteralPath (Join-Path $results 'GenmitsuControl.UpdateTests.txt') -Destination (Join-Path $portable 'UPDATE-TEST-RESULTS.txt')

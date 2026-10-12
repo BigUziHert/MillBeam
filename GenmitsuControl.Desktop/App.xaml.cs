@@ -53,14 +53,25 @@ public partial class App : Application
         var window = new MainWindow();
         MainWindow = window;
         window.Show();
-        if (e.Args.Contains("--smoke-test"))
+        if (e.Args.Contains("--smoke-test") || e.Args.Contains("--job-ui-test"))
         {
-            var index = Array.IndexOf(e.Args, "--smoke-test");
+            bool jobUiTest = e.Args.Contains("--job-ui-test");
+            var index = Array.IndexOf(e.Args, jobUiTest ? "--job-ui-test" : "--smoke-test");
             string folder = index + 1 < e.Args.Length ? e.Args[index + 1] : Path.GetTempPath();
             window.Loaded += async (_, _) =>
             {
-                try { await window.RunSmokeTestAsync(folder); Shutdown(0); }
-                catch (Exception ex) { Directory.CreateDirectory(folder); File.WriteAllText(Path.Combine(folder, "ui-smoke-error.txt"), ex.ToString()); Shutdown(1); }
+                try
+                {
+                    if (jobUiTest) await window.RunJobUiSmokeTestAsync(folder);
+                    else await window.RunSmokeTestAsync(folder);
+                    Shutdown(0);
+                }
+                catch (Exception ex)
+                {
+                    Directory.CreateDirectory(folder);
+                    File.WriteAllText(Path.Combine(folder, jobUiTest ? "job-ui-smoke-error.txt" : "ui-smoke-error.txt"), ex.ToString());
+                    Shutdown(1);
+                }
             };
         }
     }

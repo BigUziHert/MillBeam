@@ -1,10 +1,10 @@
 # MillBeam 1.5.0
 
-A native Windows desktop controller for the Genmitsu PROVerXL 6050 Plus running GRBL 1.1. Includes serial communication and a built-in simulator. This application handles machine setup, manual commands, jogging, datum management, and homing; it does not stream job files.
+A native Windows desktop controller for the Genmitsu PROVerXL 6050 Plus running GRBL 1.1. Includes serial communication, a built-in simulator, machine setup, jogging, datum management, homing, and a G-code workspace with file streaming and an interactive 3D toolpath preview.
 
 MillBeam uses the approved rounded teal-and-coral logo in the header and a matching Windows icon in the executable, title bar, taskbar, and Alt+Tab. The interface keeps the two mode buttons, large machine/work coordinate readouts, arrow jog controls, Set Work and Clear Work side by side, command console, and Work return button. **Pause** sits to the left of **Stop** and changes to **Resume** while a jog is paused. The single connection badge sits at the far right; the current mode appears beside it only while connected. Hover over the mode indicator to inspect actual settings.
 
-Maximizing the window fits the complete interface into the available desktop. The console adjusts to the remaining space, with a compact layout for smaller desktop sizes or higher Windows display scaling. Only the console history scrolls; the controls and software-stop bar stay visible. There is no notification banner between the mode buttons and machine controls. All button actions, including Home, Work, mode changes, jogging, and errors, leave the controls in place. Progress and error details appear in the console and existing status indicators.
+The workspace keeps machine controls on the left, the 3D viewer in the center, and the current job on the right. File details and the command console expand when needed. Maximizing the window fits the interface into the available desktop; smaller windows scale the controls to keep the software-stop bar visible. Only console history scrolls. Controller messages stay in the existing indicators and console; job progress and errors appear in the job panel.
 
 Version 1.4.2 gives the **Position & Jog** heading enough vertical space for the full letter shapes, including the bottom of the “g.” The font size is unchanged and the status badge retains its size.
 
@@ -21,6 +21,21 @@ Version 1.4.4 fixes the error on closing the window. Closing waits for connectio
 5. Select **Disconnect** before connecting LightBurn to the same machine. This closes and disposes the serial port.
 
 The **Simulator** selection opens no serial port. Its badge remains clearly marked SIMULATOR. Use it to explore and check the interface without hardware. Each simulator connection starts a fresh demo session; a physical controller retains its own settings and stored offsets.
+
+## G-code workspace
+
+1. Choose **Import G-code**, drop one file into the window, or choose **Load example**. Importing and preview playback work offline and never send commands to a machine. Supported file filters are `.nc`, `.gcode`, `.tap`, and `.ngc`; plain text can also be imported.
+2. Inspect the path. Drag to orbit, scroll to zoom, right/middle-drag to pan, or use **Iso**, **Top**, **Front**, and **Fit**. The slider and **Preview** animate a marker at illustrative speed. **Rapids** toggles dashed travel moves. The preview shows tool motion, not stock removal or a finished solid.
+3. Connect the simulator or controller, verify the intended Milling/Laser mode, set the G54 datum, and check the tool and travel path. Confirm **Work zero & tool checked**, then explicitly press **Start Job**. The checkbox resets after importing, changing mode/datum/connection, or finishing/stopping a run. The core rechecks fresh Idle, mode settings, and work coordinates before dispatch.
+4. **Pause** requests a feed hold and becomes **Resume** only after GRBL reports a completed hold. The spindle may remain on during hold. Resume continues the queued path. **Stop / Reset** aborts and disconnects; reconnect and check position before starting again. Closing or disconnecting during a file also attempts a reset before releasing serial. No file automatically resumes or retries after an error, reset, or connection loss.
+
+The runner sends one acknowledged command at a time. The progress bar counts commands accepted by GRBL, which can lead actual motion; **Complete** requires a subsequent Idle report and acknowledged spindle/laser/coolant shutdown. While a job owns the controller, jogging, mode/datum changes, manual console commands, and importing another file are disabled. The viewer follows reported work coordinates while the job runs. The existing jog Pause/Stop controls remain separate.
+
+Initial offline previews assume a starting work position of `(0,0,0)`, identified below the viewer. Before running, the core rebuilds the exact approach geometry from freshly reported work coordinates and the viewer uses that validated program. Estimates include programmed feed and dwell, assume 1,000 mm/min rapid travel, and exclude acceleration. They are approximate; neither the viewer nor file validation is a collision or machine-envelope check.
+
+File jobs support `G0/G1`, XY-plane `G2/G3` arcs (I/J or signed R, including helical Z), `G17`, `G20/G21`, `G90/G91`, `G94`, `G54`, `G4 P...`, `F/S`, `M3/M4/M5`, `M8/M9`, and terminal `M2/M30`. `G40/G49/G80` are accepted only as startup cancellations. Declare units and positioning before movement, feed before cutting moves, and speed before enabling output. Temporary G92/tool-length offsets must already be zero at job start. Unsupported commands, tool changes, canned cycles, other planes/work systems, offset writes, expressions, and malformed input are rejected with a source line; they are never silently omitted. Files are limited to 8 MB, 100,000 source lines, 150,000 preview segments, and GRBL's 79-character command limit. An invalid import clears the previously loaded file.
+
+The included example has spindle/laser output off, but **Start Job still commands motion**. Use the Simulator for initial review. The simulator checks job sequencing and controls, not real machining time, cut quality, or physical stopping behavior.
 
 ## GitHub updates
 
@@ -108,6 +123,7 @@ The portable release is written to `release/win-x64`. `System.IO.Ports` is the o
 
 ```powershell
 ./GenmitsuControl.Desktop/bin/Release/net8.0-windows/MillBeam.exe --smoke-test ./ui-test-results
+./GenmitsuControl.Desktop/bin/Release/net8.0-windows/MillBeam.exe --job-ui-test ./ui-test-results/jobs
 ```
 
 The smoke test connects to the simulator, operates the actual UI buttons through mode and datum changes, errors and mismatched settings, jogging, pause/resume, cancellation, homing, Work return, stop, and disconnect. It also checks branding, icon resources, the single disconnected badge, and complete-control visibility at normal, maximized, and compact sizes, and saves preview PNGs and logs before closing. Hardware verification with the user's controller is still required; automated tests do not establish physical stopping performance, a collision-free return path, or validate the selected acceleration on the machine.

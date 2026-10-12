@@ -1,0 +1,317 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using GenmitsuControl.Core;
+
+namespace GenmitsuControl.Desktop;
+
+public partial class MainWindow
+{
+    /// <summary>Exercises the actual job workspace and its simulator, without opening any serial port.</summary>
+    internal async Task RunJobUiSmokeTestAsync(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var checks = new List<string>();
+        void Assert(bool condition, string description)
+        {
+            if (!condition)
+            {
+                Capture("MillBeam-job-failure.png");
+                throw new InvalidOperationException("Job UI check failed: " + description);
+            }
+            checks.Add("PASS " + description);
+            File.WriteAllLines(Path.Combine(folder, "job-ui-smoke-results.txt"), checks);
+        }
+
+        async Task WaitUntil(Func<bool> condition, string description, int timeoutSeconds = 15)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+            while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(40);
+            RenderState();
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            Assert(condition(), description + (_localError is null ? "" : " [" + _localError + "]"));
+        }
+
+        void Click(Button button)
+        {
+            Assert(button.IsEnabled, (button.Name.Length > 0 ? button.Name : button.Content) + " is enabled before click");
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        }
+
+        Rect Bounds(FrameworkElement element, Visual ancestor) =>
+            element.TransformToAncestor(ancestor).TransformBounds(new Rect(element.RenderSize));
+
+        void AssertJobActionsStayPut(Rect[] reference, string state)
+        {
+            UpdateLayout();
+            var buttons = new[] { StartJobButton, PauseJobButton, StopJobButton };
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                var current = Bounds(buttons[i], Viewport);
+                Assert(Math.Abs(current.X - reference[i].X) <= 0.5 && Math.Abs(current.Y - reference[i].Y) <= 0.5
+                    && Math.Abs(current.Width - reference[i].Width) <= 0.5 && Math.Abs(current.Height - reference[i].Height) <= 0.5,
+                    $"{state}: {buttons[i].Name} stays in its running position ({reference[i]} -> {current})");
+            }
+        }
+
+        void AssertLayout(string state)
+        {
+            FitLayout();
+            UpdateLayout();
+            var controls = new FrameworkElement[]
+            {
+                BrandLogo, ConnectionBadgeBorder, PortPicker, ConnectButton, DisconnectButton,
+                MillingButton, LaserButton, JogPad, ZJogPad, DistancePicker, ZDistancePicker,
+                FeedPicker, ZFeedPicker, PauseJogButton, CancelJogButton, SetDatumButton,
+                ClearDatumButton, WorkButton, HomeButton, JobViewer, ImportJobButton,
+                JobFileName, JobStateText, JobMessageText, WorkZeroCheck, StartJobButton,
+                PauseJobButton, StopJobButton, JobProgressBar, JobLineText, JobElapsedText,
+                PreviewSlider, PreviewPlayButton, RapidsCheck, ConsoleCard, StopButton, UpdatesButton
+            };
+            foreach (var control in controls)
+            {
+                var bounds = Bounds(control, Viewport);
+                Assert(control.IsVisible && bounds.Width > 1 && bounds.Height > 1
+                    && bounds.Left >= -0.75 && bounds.Top >= -0.75
+                    && bounds.Right <= Viewport.ActualWidth + 0.75 && bounds.Bottom <= Viewport.ActualHeight + 0.75,
+                    $"{state}: {control.Name} is inside the viewport");
+                for (DependencyObject? ancestor = VisualTreeHelper.GetParent(control);
+                    ancestor is not null && ancestor != this; ancestor = VisualTreeHelper.GetParent(ancestor))
+                {
+                    if (ancestor is not FrameworkElement parent || parent.ActualWidth <= 0 || parent.ActualHeight <= 0) continue;
+                    if (!parent.ClipToBounds && parent is not Border) continue;
+                    var inside = Bounds(control, parent);
+                    Assert(inside.Left >= -1 && inside.Top >= -1 && inside.Right <= parent.ActualWidth + 1
+                        && inside.Bottom <= parent.ActualHeight + 1,
+                        $"{state}: {control.Name} fits its {parent.GetType().Name} ancestor ({inside}; {parent.RenderSize})");
+                }
+            }
+            foreach (var input in new[] { DistancePicker, FeedPicker, ZDistancePicker, ZFeedPicker })
+            {
+                DependencyObject? ancestor = VisualTreeHelper.GetParent(input);
+                while (ancestor is not null && ancestor is not Grid) ancestor = VisualTreeHelper.GetParent(ancestor);
+                Assert(ancestor is Grid, $"{state}: {input.Name} has a layout grid");
+                var grid = (Grid)ancestor!;
+                var inside = Bounds(input, grid);
+                Assert(inside.Left >= -0.75 && inside.Top >= -0.75 && inside.Right <= grid.ActualWidth + 0.75
+                    && inside.Bottom <= grid.ActualHeight + 0.75 && input.ActualHeight >= 32,
+                    $"{state}: {input.Name} fully fits its input grid ({inside}; {grid.RenderSize})");
+                if (VisualTreeHelper.GetParent(grid) is FrameworkElement gridParent)
+                {
+                    var slot = System.Windows.Controls.Primitives.LayoutInformation.GetLayoutSlot(grid);
+                    var allocated = Bounds(input, gridParent);
+                    Assert(allocated.Top >= slot.Top - 0.75 && allocated.Bottom <= slot.Bottom + 0.75,
+                        $"{state}: {input.Name} fits the height allocated to its grid row ({allocated}; slot {slot})");
+                }
+
+                var editable = input.Template.FindName("PART_EditableTextBox", input) as TextBox;
+                Assert(editable is { IsVisible: true } && editable.Text.Length > 0,
+                    $"{state}: {input.Name} exposes its visible numeric text editor");
+                var host = editable!.Template.FindName("PART_ContentHost", editable) as ScrollViewer;
+                var presenter = host is null ? null : Descendants<ScrollContentPresenter>(host).FirstOrDefault();
+                Assert(presenter is not null, $"{state}: {input.Name} exposes its editable text viewport");
+                var textViewport = Bounds(presenter!, editable);
+                var first = editable.GetRectFromCharacterIndex(0);
+                var last = editable.GetRectFromCharacterIndex(editable.Text.Length - 1, true);
+                Assert(!first.IsEmpty && !last.IsEmpty && first.Left >= textViewport.Left - 0.75
+                    && last.Right <= textViewport.Right + 0.75 && first.Top >= textViewport.Top - 0.75
+                    && last.Top >= textViewport.Top - 0.75 && first.Bottom <= textViewport.Bottom + 0.75
+                    && last.Bottom <= textViewport.Bottom + 0.75,
+                    $"{state}: {input.Name} numeric glyphs fit the editable text viewport (first {first}; last {last}; viewport {textViewport})");
+            }
+            Assert(JobViewer.ActualHeight >= 220 && JobViewer.ActualWidth >= 380,
+                $"{state}: the 3D viewer retains useful content dimensions ({JobViewer.RenderSize})");
+            Assert(Bounds(JobViewer, Viewport).Height >= 140,
+                $"{state}: the displayed 3D viewport remains at least 140 pixels tall");
+            Assert(Bounds(StartJobButton, Viewport).Height >= 19 && Bounds(StopJobButton, Viewport).Height >= 14,
+                $"{state}: job actions retain visible button heights");
+            Assert(Bounds(ConsoleCard, Viewport).Bottom <= Bounds(FooterBar, Viewport).Top + 1,
+                $"{state}: console stays above the persistent software stop");
+        }
+
+        RenderTargetBitmap Bitmap(FrameworkElement visual)
+        {
+            UpdateLayout();
+            var size = visual.RenderSize;
+            var bitmap = new RenderTargetBitmap(Math.Max(1, (int)Math.Ceiling(size.Width)),
+                Math.Max(1, (int)Math.Ceiling(size.Height)), 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            return bitmap;
+        }
+
+        byte[] ViewerPixels()
+        {
+            var bitmap = Bitmap(JobViewer);
+            var pixels = new byte[bitmap.PixelWidth * bitmap.PixelHeight * 4];
+            bitmap.CopyPixels(pixels, bitmap.PixelWidth * 4, 0);
+            return pixels;
+        }
+
+        void Capture(string name)
+        {
+            FitLayout();
+            UpdateLayout();
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(Bitmap(Viewport)));
+            using var output = File.Create(Path.Combine(folder, name));
+            png.Save(output);
+        }
+
+        IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is T matching) yield return matching;
+                foreach (var descendant in Descendants<T>(child)) yield return descendant;
+            }
+        }
+
+        async Task Import(string source, string name) =>
+            await LoadJobAsync(() => Task.FromResult((source, name)));
+
+        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        Assert(_controller is null, "job UI smoke test begins offline");
+        Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled, "an empty workspace cannot start or preview a job");
+        AssertLayout("empty workspace");
+        Capture("MillBeam-job-empty.png");
+
+        await Import(ExampleProgram(), "pocket-example.nc");
+        Assert(_program is { HasMotion: true } && JobFileName.Text == "pocket-example.nc",
+            "example import populates the file and toolpath");
+        Assert(_controller is null && !StartJobButton.IsEnabled && PreviewSlider.IsEnabled,
+            "offline import enables preview without connecting or enabling machine motion");
+        AssertLayout("loaded default workspace");
+        Capture("MillBeam-job-loaded.png");
+
+        var beforeScrub = ViewerPixels();
+        PreviewSlider.Value = 0.6;
+        Assert(!beforeScrub.SequenceEqual(ViewerPixels()), "scrubbing visibly changes the toolpath preview marker");
+        var beforePlay = PreviewSlider.Value;
+        Click(PreviewPlayButton);
+        await WaitUntil(() => PreviewSlider.Value > beforePlay, "preview playback advances its slider");
+        Click(PreviewPlayButton);
+        Assert(!_previewTimer.IsEnabled && _controller is null, "stopping preview playback leaves the application offline");
+        foreach (var view in new[] { "Top", "Front", "Iso" })
+        {
+            var beforeView = ViewerPixels();
+            Click(Descendants<Button>(RootLayout).Single(button => Equals(button.Tag, view)));
+            Assert(!beforeView.SequenceEqual(ViewerPixels()), view + " changes the actual rendered projection");
+        }
+        var withRapids = ViewerPixels();
+        RapidsCheck.IsChecked = false;
+        Assert(!JobViewer.ShowRapids && !withRapids.SequenceEqual(ViewerPixels()), "rapid visibility changes the rendered toolpath");
+        RapidsCheck.IsChecked = true;
+        Click(UnitsButton);
+        Assert(JobViewer.DisplayInches, "display-unit changes reach the 3D viewer");
+        Click(UnitsButton);
+
+        double originalWidth = Width, originalHeight = Height;
+        var originalWindowState = WindowState;
+        WindowState = WindowState.Normal;
+        foreach (var size in new[] { (1366d, 768d), (1093d, 582d), (800d, 500d) })
+        {
+            Width = size.Item1; Height = size.Item2;
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            AssertLayout($"{size.Item1:0}x{size.Item2:0} workspace");
+            if (size.Item1 == 1093) Capture("MillBeam-job-compact.png");
+        }
+        Width = originalWidth; Height = originalHeight; WindowState = originalWindowState;
+        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+
+        await Import("G21 G90\nG81 X10 Y10 Z-2 R1 F200\nM30", "unsupported-cycle.nc");
+        Assert(_program is null && _jobImportError is not null && JobFileName.Text == "No file loaded",
+            "an unsupported import clears the old file and exposes its error");
+        Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled,
+            "unsupported imports cannot run or leave the previous preview active");
+        Capture("MillBeam-job-import-error.png");
+        await Import(ExampleProgram(), "pocket-example.nc");
+
+        PortPicker.SelectedItem = SimulatorPort;
+        Assert(Equals(PortPicker.SelectedItem, SimulatorPort), "only the no-machine simulator port is selected");
+        Click(ConnectButton);
+        await WaitUntil(() => !_uiBusy && _controller?.Snapshot.CanMutate == true,
+            "simulator connection and controller readback complete");
+        Assert(_activeSimulator is not null && _usingSimulator && ConnectionBadge.Text == "SIMULATOR",
+            "the connected device is the simulator");
+        Assert(WorkZeroCheck.IsEnabled && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled,
+            "a connected file still requires work-zero and tool confirmation");
+        WorkZeroCheck.IsChecked = true;
+        Assert(StartJobButton.IsEnabled, "setup confirmation enables Start Job");
+        _activeSimulator!.MotionDuration = TimeSpan.FromMilliseconds(700);
+        Click(StartJobButton);
+        await WaitUntil(() => _controller!.Job.State == GCodeJobState.Running && _controller.Job.AcknowledgedLines >= 5,
+            "Start Job begins accepted file streaming on the simulator");
+        Assert(_uiBusy && !JogPad.IsEnabled && !ZJogPad.IsEnabled && !SendButton.IsEnabled
+            && !MillingButton.IsEnabled && !LaserButton.IsEnabled && !SetDatumButton.IsEnabled
+            && !ClearDatumButton.IsEnabled && !HomeButton.IsEnabled && !WorkButton.IsEnabled,
+            "job streaming disables competing jog, console, profile and datum commands");
+        Assert(!ImportJobButton.IsEnabled && !DemoJobButton.IsEnabled && !PreviewSlider.IsEnabled
+            && !StartJobButton.IsEnabled && StopJobButton.IsEnabled && StopButton.IsEnabled,
+            "job streaming locks import and preview while preserving stop controls");
+        AssertLayout("running workspace");
+        Capture("MillBeam-job-running.png");
+        var runningJobActionBounds = new[] { StartJobButton, PauseJobButton, StopJobButton }
+            .Select(button => Bounds(button, Viewport)).ToArray();
+
+        Click(PauseJobButton);
+        await WaitUntil(() => _controller!.Job.State == GCodeJobState.Paused && !_jobControlPending,
+            "Pause waits for a confirmed hold");
+        Assert(_controller!.Snapshot.State == "Hold:0" && Equals(PauseJobButton.Content, "Resume"),
+            "confirmed pause changes the action to Resume");
+        var acceptedWhilePaused = _controller.Job.AcknowledgedLines;
+        var pausedPosition = _controller.Snapshot.WorkPosition;
+        await Task.Delay(250);
+        Assert(_controller.Job.AcknowledgedLines == acceptedWhilePaused && _controller.Snapshot.WorkPosition == pausedPosition,
+            "paused simulator motion and accepted-command progress remain stationary");
+        AssertLayout("paused workspace");
+        AssertJobActionsStayPut(runningJobActionBounds, "paused workspace");
+        Capture("MillBeam-job-paused.png");
+        Click(PauseJobButton);
+        await WaitUntil(() => _controller!.Job.State == GCodeJobState.Running && !_jobControlPending
+            && _controller.Job.AcknowledgedLines > acceptedWhilePaused, "Resume continues the queued file");
+        AssertJobActionsStayPut(runningJobActionBounds, "resumed workspace");
+        Click(StopJobButton);
+        await WaitUntil(() => !_uiBusy && _controller!.Job.State == GCodeJobState.Stopped && !_controller.Snapshot.Connected,
+            "Stop aborts the file, resets the simulator and releases the connection");
+        Assert(WorkZeroCheck.IsChecked != true && !PauseJobButton.IsEnabled && !StartJobButton.IsEnabled,
+            "a stopped file cannot resume and loses its setup confirmation");
+        Capture("MillBeam-job-stopped.png");
+
+        const string shortProgram = "G21 G90 G17 G94 G54\nM5\nG0 X10 Y10 Z5\nG1 X20 Y15 Z0 F300\nG1 X30 Y10 Z-1\nG0 Z5\nM5\nM30";
+        await Import(shortProgram, "completion-check.nc");
+        PortPicker.SelectedItem = SimulatorPort;
+        Click(ConnectButton);
+        await WaitUntil(() => !_uiBusy && _controller?.Snapshot.CanMutate == true, "a fresh simulator connects after Stop");
+        _activeSimulator!.MotionDuration = TimeSpan.FromMilliseconds(160);
+        WorkZeroCheck.IsChecked = true;
+        Click(StartJobButton);
+        await WaitUntil(() => !_uiBusy && _controller!.Job.State == GCodeJobState.Completed,
+            "the short file reaches confirmed physical completion");
+        Assert(_controller!.Snapshot.IsIdle && _controller.Job.AcknowledgedLines == _controller.Job.TotalLines
+            && _controller.Job.Progress == 1 && JobProgressBar.Value == 100 && JobStateText.Text == "Complete",
+            "completion requires Idle and shows all file commands accepted");
+        Assert(_controller.Snapshot.WorkPosition is { } finalPosition
+            && Math.Abs(finalPosition.X - 30) < .01 && Math.Abs(finalPosition.Y - 10) < .01 && Math.Abs(finalPosition.Z - 5) < .01,
+            "the simulated tool reaches the file's final work coordinates");
+        Assert(WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled && !PauseJobButton.IsEnabled
+            && !StopJobButton.IsEnabled && ImportJobButton.IsEnabled && PreviewSlider.IsEnabled,
+            "completion restores import and preview but requires renewed setup confirmation");
+        AssertLayout("completed workspace");
+        Capture("MillBeam-job-complete.png");
+
+        ConsoleExpander.IsExpanded = true;
+        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        AssertLayout("expanded console workspace");
+        Assert(ConsoleOutput.IsVisible && ConsoleOutput.ActualHeight >= 70 && CommandInput.IsVisible && SendButton.IsVisible,
+            "expanding the console retains its output and command input");
+        Capture("MillBeam-job-console.png");
+        ConsoleExpander.IsExpanded = false;
+        Click(DisconnectButton);
+        await WaitUntil(() => _controller?.Snapshot.Connected != true && !_uiBusy,
+            "job UI smoke test releases the simulator connection");
+    }
+}

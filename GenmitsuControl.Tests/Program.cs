@@ -10,6 +10,8 @@ internal static class Program
 
     private static async Task<int> Main()
     {
+        await Run("G-code parsing and toolpath geometry", GCodeTests.RunAsync);
+        await Run("G-code job streaming, hold/resume, abort and synchronization", JobTests.RunAsync);
         await Run("Connect reads actual mode, settings and both coordinate systems", async () => await WithController(async (c, t) =>
         {
             Check(c.Snapshot.Connected && c.Snapshot.IsIdle, "Expected connected Idle state.");

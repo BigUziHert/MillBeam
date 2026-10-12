@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        InitializeJobWorkspace();
         UpdateUnitInputs(new[] { 1d, 500d, 1d, 500d });
         RefreshPorts();
         AppendLog("Ready. Connect to a GRBL 1.1 controller, or select Simulator to explore.");
@@ -55,7 +56,7 @@ public partial class MainWindow : Window
     {
         if (RootLayout is null || Viewport.ActualWidth <= 0 || Viewport.ActualHeight <= 0) return;
         double availableWidth = Viewport.ActualWidth, availableHeight = Viewport.ActualHeight;
-        double scale = Math.Min(1, availableWidth / 1200);
+        double scale = Math.Min(1, availableWidth / 1320);
         // The console absorbs normal resizing. On a smaller desktop or at high DPI,
         // scale only enough to keep every control visible.
         for (int pass = 0; pass < 2; pass++)
@@ -65,13 +66,14 @@ public partial class MainWindow : Window
             HeaderBar.Measure(fullWidth);
             FooterBar.Measure(fullWidth);
             double requiredHeight = HeaderBar.DesiredSize.Height + FooterBar.DesiredSize.Height
-                + BodyGrid.Margin.Top + BodyGrid.Margin.Bottom + BodyGrid.RowDefinitions[Grid.GetRow(ConsoleCard)].MinHeight;
+                + BodyGrid.Margin.Top + BodyGrid.Margin.Bottom;
             var bodyWidth = new Size(width - BodyGrid.Margin.Left - BodyGrid.Margin.Right, double.PositiveInfinity);
             foreach (FrameworkElement section in BodyGrid.Children)
             {
-                if (section == ConsoleCard) continue;
                 section.Measure(bodyWidth);
-                requiredHeight += section.DesiredSize.Height;
+                requiredHeight += Grid.GetRow(section) == 2
+                    ? Math.Max(BodyGrid.RowDefinitions[2].MinHeight, section.DesiredSize.Height)
+                    : section.DesiredSize.Height;
             }
             scale = Math.Min(scale, availableHeight / (requiredHeight + 2));
         }
@@ -343,7 +345,8 @@ public partial class MainWindow : Window
         JogPad.IsEnabled = ZJogPad.IsEnabled = canMutate;
         HomeButton.IsEnabled = connected && !busy && !paused && !pausing && (s!.IsIdle || s.State.StartsWith("Alarm", StringComparison.OrdinalIgnoreCase));
         WorkButton.IsEnabled = canMutate;
-        CancelJogButton.IsEnabled = StopButton.IsEnabled = connected;
+        StopButton.IsEnabled = connected;
+        CancelJogButton.IsEnabled = connected && _controller?.Job.IsActive != true;
         PauseJogButton.IsEnabled = connected && !_pauseResumeInProgress && (s!.CanPauseJog || s.CanResumeJog);
         PauseJogButton.Content = pausing ? "Pausing…" : paused ? "Resume" : "Pause";
         System.Windows.Automation.AutomationProperties.SetName(PauseJogButton, PauseJogButton.Content.ToString());
@@ -401,6 +404,7 @@ public partial class MainWindow : Window
         WorkHeader.Text = connected ? $"Work {s!.ActiveCoordinateSystem} ({UnitSymbol})" : $"Work ({UnitSymbol})";
         var offset = connected ? s!.G54Offset : null;
         G54X.Text = Coord(offset?.X); G54Y.Text = Coord(offset?.Y); G54Z.Text = Coord(offset?.Z);
+        RenderJobState();
         FitLayout();
     }
 
@@ -416,6 +420,7 @@ public partial class MainWindow : Window
         _closing = true;
         IsEnabled = false;
         _uiTimer.Stop();
+        StopPreview();
         try { if (_controller is not null) await _controller.DisposeAsync(); }
         catch (Exception ex) { AppendLog("ERROR closing connection: " + ex.Message); }
         finally
@@ -429,6 +434,7 @@ public partial class MainWindow : Window
 
     internal async Task RunSmokeTestAsync(string folder)
     {
+        ConsoleExpander.IsExpanded = true;
         Directory.CreateDirectory(folder);
         var checks = new List<string>();
         var stationaryControls = new FrameworkElement[] { UnitsButton, ConnectionBadgeBorder, PortPicker, ConnectButton,
