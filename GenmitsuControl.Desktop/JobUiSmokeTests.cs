@@ -163,6 +163,14 @@ public partial class MainWindow
             png.Save(output);
         }
 
+        async Task CaptureReady(string name)
+        {
+            FitLayout();
+            UpdateLayout();
+            await JobViewer.WaitForRenderAsync();
+            Capture(name);
+        }
+
         IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
         {
             for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
@@ -180,7 +188,7 @@ public partial class MainWindow
         Assert(_controller is null, "job UI smoke test begins offline");
         Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled, "an empty workspace cannot start or preview a job");
         AssertLayout("empty workspace");
-        Capture("MillBeam-job-empty.png");
+        await CaptureReady("MillBeam-job-empty.png");
 
         await Import(ExampleProgram(), "pocket-example.nc");
         Assert(_program is { HasMotion: true } && JobFileName.Text == "pocket-example.nc",
@@ -190,7 +198,7 @@ public partial class MainWindow
         Assert(PreviewSpeedText.Text == "1x" && PreviewTimeText.Text == "Est. " + FriendlyDuration(_program!.EstimatedDuration),
             "an imported file starts at 1x with its estimated job time visible");
         AssertLayout("loaded default workspace");
-        Capture("MillBeam-job-loaded.png");
+        await CaptureReady("MillBeam-job-loaded.png");
 
         var beforeScrub = ViewerPixels();
         PreviewSlider.Value = 0.6;
@@ -232,6 +240,7 @@ public partial class MainWindow
         {
             var beforeView = ViewerPixels();
             JobViewer.SetView(view);
+            await JobViewer.WaitForRenderAsync();
             Assert(!beforeView.SequenceEqual(ViewerPixels()), view + " changes the actual rendered projection");
         }
         var cubeRegions = new HashSet<string>();
@@ -326,15 +335,16 @@ public partial class MainWindow
         Assert((JobViewer.CameraDirection - home).Length < 1e-9, "cube Home restores the isometric view");
         HoverCube();
         Assert(CubeControls().SequenceEqual(new[] { "HOME" }), "isometric Home hides the face-only rotation controls");
-        Capture("MillBeam-job-view-cube.png");
-        Capture("MillBeam-job-cube-isometric-active.png");
+        await CaptureReady("MillBeam-job-view-cube.png");
+        await CaptureReady("MillBeam-job-cube-isometric-active.png");
         JobViewer.SetView("FRONT");
         HoverCube();
         var frontCenter = JobViewer.GetViewCubeTargets().Single(target => target.Name == "FRONT").Center;
         var cubeHome = JobViewer.GetViewCubeTargets().Single(target => target.Name == "HOME").Center;
         JobViewer.UpdateViewCubeHover(cubeHome);
+        await JobViewer.WaitForRenderAsync();
         var activeCubePixels = ViewerPixels();
-        Capture("MillBeam-job-cube-front-active.png");
+        await CaptureReady("MillBeam-job-cube-front-active.png");
         JobViewer.UpdateViewCubeHover(new Point(-1, -1));
         var idleCubePixels = ViewerPixels();
         // Sample inside the face, clear of its centered label and the floating controls.
@@ -345,7 +355,7 @@ public partial class MainWindow
             - idleCubePixels[cubeSample + channel]));
         Assert(fadeDifference >= 5 && !activeCubePixels.SequenceEqual(idleCubePixels),
             "leaving the cube visibly fades the rendered face and hides the floating controls");
-        Capture("MillBeam-job-cube-front-idle.png");
+        await CaptureReady("MillBeam-job-cube-front-idle.png");
         Assert(!JobViewer.ActivateViewCube(cubeHome), "hidden Home controls cannot be clicked outside hover");
         JobViewer.SetView("ISO");
         Click(UnitsButton);
@@ -360,7 +370,7 @@ public partial class MainWindow
             Width = size.Item1; Height = size.Item2;
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             AssertLayout($"{size.Item1:0}x{size.Item2:0} workspace");
-            if (size.Item1 == 1093) Capture("MillBeam-job-compact.png");
+            if (size.Item1 == 1093) await CaptureReady("MillBeam-job-compact.png");
         }
         Width = originalWidth; Height = originalHeight; WindowState = originalWindowState;
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
@@ -370,7 +380,7 @@ public partial class MainWindow
             "an unsupported import clears the old file and exposes its error");
         Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled,
             "unsupported imports cannot run or leave the previous preview active");
-        Capture("MillBeam-job-import-error.png");
+        await CaptureReady("MillBeam-job-import-error.png");
         await Import(ExampleProgram(), "pocket-example.nc");
         Assert(PreviewSpeedText.Text == "1x", "loading another file restores the default preview speed");
 
@@ -398,7 +408,7 @@ public partial class MainWindow
             && !StartJobButton.IsEnabled && StopJobButton.IsEnabled && StopButton.IsEnabled,
             "job streaming locks import and preview while preserving stop controls");
         AssertLayout("running workspace");
-        Capture("MillBeam-job-running.png");
+        await CaptureReady("MillBeam-job-running.png");
         var runningJobActionBounds = new[] { StartJobButton, PauseJobButton, StopJobButton }
             .Select(button => Bounds(button, Viewport)).ToArray();
 
@@ -414,7 +424,7 @@ public partial class MainWindow
             "paused simulator motion and accepted-command progress remain stationary");
         AssertLayout("paused workspace");
         AssertJobActionsStayPut(runningJobActionBounds, "paused workspace");
-        Capture("MillBeam-job-paused.png");
+        await CaptureReady("MillBeam-job-paused.png");
         Click(PauseJobButton);
         await WaitUntil(() => _controller!.Job.State == GCodeJobState.Running && !_jobControlPending
             && _controller.Job.AcknowledgedLines > acceptedWhilePaused, "Resume continues the queued file");
@@ -424,7 +434,7 @@ public partial class MainWindow
             "Stop aborts the file, resets the simulator and releases the connection");
         Assert(WorkZeroCheck.IsChecked != true && !PauseJobButton.IsEnabled && !StartJobButton.IsEnabled,
             "a stopped file cannot resume and loses its setup confirmation");
-        Capture("MillBeam-job-stopped.png");
+        await CaptureReady("MillBeam-job-stopped.png");
 
         const string shortProgram = "G21 G90 G17 G94 G54\nT1M6\nM5\nG0 X10 Y10 Z5\nG1 X20 Y15 Z0 F300\nG1 X30 Y10 Z-1\nG0 Z5\nM5\nM30";
         await Import(shortProgram, "completion-check.nc");
@@ -438,7 +448,7 @@ public partial class MainWindow
         Assert(WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled && _controller?.Snapshot.Connected != true,
             "importing startup M6 while offline cannot bypass setup confirmation or start motion");
         AssertLayout("initial manual tool setup workspace");
-        Capture("MillBeam-job-initial-tool-setup.png");
+        await CaptureReady("MillBeam-job-initial-tool-setup.png");
         PortPicker.SelectedItem = SimulatorPort;
         Click(ConnectButton);
         await WaitUntil(() => !_uiBusy && _controller?.Snapshot.CanMutate == true, "a fresh simulator connects after Stop");
@@ -491,14 +501,14 @@ public partial class MainWindow
             && !StopJobButton.IsEnabled && ImportJobButton.IsEnabled && PreviewSlider.IsEnabled,
             "completion restores import and preview but requires renewed setup confirmation");
         AssertLayout("completed workspace");
-        Capture("MillBeam-job-complete.png");
+        await CaptureReady("MillBeam-job-complete.png");
 
         ConsoleExpander.IsExpanded = true;
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         AssertLayout("expanded console workspace");
         Assert(ConsoleOutput.IsVisible && ConsoleOutput.ActualHeight >= 70 && CommandInput.IsVisible && SendButton.IsVisible,
             "expanding the console retains its output and command input");
-        Capture("MillBeam-job-console.png");
+        await CaptureReady("MillBeam-job-console.png");
         ConsoleExpander.IsExpanded = false;
         Click(DisconnectButton);
         await WaitUntil(() => _controller?.Snapshot.Connected != true && !_uiBusy,

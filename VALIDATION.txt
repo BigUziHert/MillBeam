@@ -1,3 +1,54 @@
+G-code workspace revision 6 - large-file responsiveness (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v6/MillBeam.exe
+Release publish succeeded with zero warnings/errors. The exact packaged EXE
+passed scripts/ci-smoke.ps1: 274 controller UI, 1943 job UI, 31 shutdown,
+and 51 update dialog checks. Core/controller runner: 78 passed, 0 failed.
+The opt-in packaged performance suite passed 41 additional checks.
+
+Imports and fresh-position validation are cancellable background work.
+Chunked storage, reusable parser buffers and source-backed command slices
+avoid per-line duplication and large collection copies. Limits are now
+128 MiB, 5,000,000 source lines and 5,000,000 expanded preview segments.
+The optional two-million-move parser regression passed, including full
+command preservation, 12-hour timeline, late errors and size/arc limits.
+Simulator tests also cover Stop/disconnect during job preparation.
+
+The viewer caches bounded path bitmaps and renders on a background worker.
+Display simplification preserves stroke endpoints, cutting/travel changes
+and discontinuities. Sustained orbit input coalesces without starving frame
+publication; release restores detailed rendering for the final camera.
+Tests cover immediate drag restart after cancellation, latest-view updates,
+file clearing and no path rebuild during playback/cube hover. UI controller
+events and logs are batched; a 100,000-line burst verifies bounded queues,
+explicit overflow reporting, collapsed-console behavior and stale sources.
+
+Measured with a 1000x700 test window on this machine, comparing v5 with v6:
+- Moe: playback redraw/capture fell from 1025-1055 ms to 24-27 ms;
+  complete camera changes fell from 1.1-16.2 s to 54-72 ms.
+- Butterfly: playback redraw/capture fell from 754-780 ms to 23-26 ms;
+  complete camera changes fell from 0.86-1.89 s to 48-56 ms.
+- Parsing allocated about 49/53 MB for Moe/Butterfly versus 416/457 MB
+  previously (about 88% less). Final parse/read timings were about 181/178 ms.
+- A generated 37.3 MB, 2,000,000-move raster represents an estimated
+  11.99-hour job. Source generation plus parsing took 1.21 s, initial view
+  about 105 ms and playback redraw/capture 23-25 ms. Every command remains.
+- Across 120 orbit events at nominal 16 ms spacing, Moe, Butterfly and the
+  synthetic job published 85, 120 and 105 frames while interaction continued.
+
+Timings are local benchmark measurements, not guaranteed frame rates.
+Evidence: ui-test-results/gcode-v6/performance-release and smoke-release;
+the baseline is under ui-test-results/viewer-baseline. Both user files are
+bit-identical to v5 for ordered commands/source lines, all segment coordinate
+bits, metadata, bounds, estimated duration and 1,001 timeline samples.
+Comparison evidence: ui-test-results/parser-integrity. User files stay
+outside the repository. Final path screenshots were inspected; the packaged
+app imported Moe through its file dialog, orbited, selected Top and played/
+paused offline. The optimized build is left open with that file loaded.
+No serial port or CNC hardware was used; this is not a physical 12-hour run.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 5 - initial manual tool setup (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v5/MillBeam.exe

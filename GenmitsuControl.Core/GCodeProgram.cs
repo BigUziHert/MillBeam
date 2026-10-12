@@ -1,17 +1,15 @@
-using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
 
 namespace GenmitsuControl.Core;
 
-public sealed record GCodeLine(int SourceLine, string Command);
-public sealed record ToolpathSegment(AxisPosition Start, AxisPosition End, bool Rapid, int SourceLine);
-internal readonly record struct GCodePreviewInterval(double EndSeconds, AxisPosition Start, AxisPosition End);
+public readonly record struct ToolpathSegment(AxisPosition Start, AxisPosition End, bool Rapid, int SourceLine);
+internal readonly record struct GCodePreviewInterval(double EndSeconds, int SegmentIndex);
 
 /// <summary>A validated GRBL program. All geometry is in millimetres; this is a toolpath, not a stock-removal simulation.</summary>
 public sealed class GCodeProgram
 {
-    private readonly GCodePreviewInterval[] _previewIntervals;
+    private readonly GCodeStorage<GCodePreviewInterval> _previewIntervals;
     private readonly AxisPosition _startPosition;
     private readonly AxisPosition _endPosition;
     public string Name { get; }
@@ -31,14 +29,14 @@ public sealed class GCodeProgram
     public bool RequiresStartPosition { get; }
     public bool HasMotion => Segments.Count > 0;
 
-    internal GCodeProgram(string name, string sourceText, List<GCodeLine> lines, List<ToolpathSegment> segments,
+    internal GCodeProgram(string name, string sourceText, GCodeStorage<GCodeLine> lines, GCodeStorage<ToolpathSegment> segments,
         AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition,
-        int? toolNumber, bool requiresInitialToolSetup, List<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition)
+        int? toolNumber, bool requiresInitialToolSetup, GCodeStorage<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition)
     {
         Name = name;
         SourceText = sourceText;
-        Lines = new ReadOnlyCollection<GCodeLine>(lines.ToArray());
-        Segments = new ReadOnlyCollection<ToolpathSegment>(segments.ToArray());
+        Lines = lines;
+        Segments = segments;
         Min = min;
         Max = max;
         EstimatedDuration = TimeSpan.FromSeconds(seconds);
@@ -46,7 +44,7 @@ public sealed class GCodeProgram
         RequiresStartPosition = requiresStartPosition;
         ToolNumber = toolNumber;
         RequiresInitialToolSetup = requiresInitialToolSetup;
-        _previewIntervals = previewIntervals.ToArray();
+        _previewIntervals = previewIntervals;
         _startPosition = startPosition;
         _endPosition = endPosition;
     }
@@ -58,9 +56,9 @@ public sealed class GCodeProgram
     public AxisPosition GetPreviewPosition(TimeSpan elapsed)
     {
         if (elapsed <= TimeSpan.Zero) return _startPosition;
-        if (elapsed >= EstimatedDuration || _previewIntervals.Length == 0) return _endPosition;
+        if (elapsed >= EstimatedDuration || _previewIntervals.Count == 0) return _endPosition;
         double seconds = elapsed.TotalSeconds;
-        int low = 0, high = _previewIntervals.Length - 1;
+        int low = 0, high = _previewIntervals.Count - 1;
         while (low < high)
         {
             int middle = low + (high - low) / 2;
@@ -68,11 +66,15 @@ public sealed class GCodeProgram
             else high = middle;
         }
         var interval = _previewIntervals[low];
+        // A negative index is a dwell after ~index segments; no duplicate position objects are needed.
+        if (interval.SegmentIndex < 0)
+            return interval.SegmentIndex == -1 ? _startPosition : Segments[-interval.SegmentIndex - 2].End;
+        var segment = Segments[interval.SegmentIndex];
         double startSeconds = low == 0 ? 0 : _previewIntervals[low - 1].EndSeconds;
         double progress = Math.Clamp((seconds - startSeconds) / (interval.EndSeconds - startSeconds), 0, 1);
-        return new AxisPosition(interval.Start.X + (interval.End.X - interval.Start.X) * progress,
-            interval.Start.Y + (interval.End.Y - interval.Start.Y) * progress,
-            interval.Start.Z + (interval.End.Z - interval.Start.Z) * progress);
+        return new AxisPosition(segment.Start.X + (segment.End.X - segment.Start.X) * progress,
+            segment.Start.Y + (segment.End.Y - segment.Start.Y) * progress,
+            segment.Start.Z + (segment.End.Z - segment.Start.Z) * progress);
     }
 }
 
@@ -83,28 +85,30 @@ public sealed class GCodeProgram
 /// </summary>
 public static class GCodeParser
 {
-    public const int MaximumFileCharacters = 8 * 1024 * 1024;
-    public const int MaximumSourceLines = 500_000;
-    public const int MaximumSegments = 500_000;
+    public const int MaximumFileCharacters = 128 * 1024 * 1024;
+    public const int MaximumSourceLines = 5_000_000;
+    public const int MaximumSegments = 5_000_000;
     private const double MaximumCoordinate = 1_000_000;
     private const double RapidMillimetersPerMinute = 1000;
     private const double TwoPi = 2 * Math.PI;
 
-    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null)
+    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(fileName);
+        cancellationToken.ThrowIfCancellationRequested();
         if (text.Length > MaximumFileCharacters)
-            throw new FormatException("The G-code file exceeds the 8 MB text limit.");
+            throw new FormatException("The G-code file exceeds the 128 MiB text limit.");
         if (startPosition is not null && !ValidPosition(startPosition))
             throw new ArgumentOutOfRangeException(nameof(startPosition), "Starting coordinates must be finite and within ±1,000,000 mm.");
 
-        var lines = new List<GCodeLine>();
-        var segments = new List<ToolpathSegment>();
-        var previewIntervals = new List<GCodePreviewInterval>();
+        var lines = new GCodeStorage<GCodeLine>();
+        var segments = new GCodeStorage<ToolpathSegment>();
+        var previewIntervals = new GCodeStorage<GCodePreviewInterval>();
         var position = startPosition ?? new AxisPosition(0, 0, 0);
         var initialPosition = position;
-        AxisPosition? minimum = null, maximum = null;
+        double minX = double.PositiveInfinity, minY = minX, minZ = minX;
+        double maxX = double.NegativeInfinity, maxY = maxX, maxZ = maxX;
         bool? inches = null, absolute = null;
         int? motion = null;
         int? selectedTool = null;
@@ -117,46 +121,58 @@ public static class GCodeParser
 
         void Include(AxisPosition p)
         {
-            minimum = minimum is null ? p : new(Math.Min(minimum.X, p.X), Math.Min(minimum.Y, p.Y), Math.Min(minimum.Z, p.Z));
-            maximum = maximum is null ? p : new(Math.Max(maximum.X, p.X), Math.Max(maximum.Y, p.Y), Math.Max(maximum.Z, p.Z));
+            minX = Math.Min(minX, p.X); minY = Math.Min(minY, p.Y); minZ = Math.Min(minZ, p.Z);
+            maxX = Math.Max(maxX, p.X); maxY = Math.Max(maxY, p.Y); maxZ = Math.Max(maxZ, p.Z);
         }
 
-        void AddTime(AxisPosition start, AxisPosition end, double duration)
+        void AddTime(int segmentIndex, double duration)
         {
             if (duration <= 0) return;
             double endSeconds = seconds + duration;
             // Sub-resolution moves must not create a zero-width interval after a long dwell.
             if (endSeconds <= seconds) return;
             seconds = endSeconds;
-            previewIntervals.Add(new(seconds, start, end));
+            previewIntervals.Append(new(seconds, segmentIndex));
         }
 
         void AddSegment(AxisPosition end, bool rapid, double duration)
         {
+            if ((segments.Count & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
             if (segments.Count >= MaximumSegments)
                 throw Error(sourceLine, $"Toolpath exceeds the {MaximumSegments:N0} segment limit.");
             if (!ValidPosition(end)) throw Error(sourceLine, "Coordinates must stay within ±1,000,000 mm.");
-            Include(position);
+            if (segments.Count == 0) Include(position);
             Include(end);
-            segments.Add(new(position, end, rapid, sourceLine));
-            AddTime(position, end, duration);
+            segments.Append(new(position, end, rapid, sourceLine));
+            AddTime(segments.Count - 1, duration);
             position = end;
         }
 
-        using var reader = new StringReader(text);
-        string? raw;
-        while ((raw = reader.ReadLine()) is not null)
+        var words = new List<Word>(16);
+        var values = new WordValues();
+        var groups = new HashSet<string>();
+        var canonical = new StringBuilder(80);
+        var commentBuffer = new StringBuilder();
+        int sourceOffset = 0;
+        while (sourceOffset < text.Length)
         {
+            if ((sourceLine & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
+            int rawStart = sourceOffset;
+            int relativeEnd = text.AsSpan(sourceOffset).IndexOfAny('\r', '\n');
+            int rawLength = relativeEnd < 0 ? text.Length - sourceOffset : relativeEnd;
+            sourceOffset += rawLength;
+            if (sourceOffset < text.Length && text[sourceOffset++] == '\r' && sourceOffset < text.Length && text[sourceOffset] == '\n') sourceOffset++;
+            var raw = text.AsSpan(rawStart, rawLength);
             sourceLine++;
             if (sourceLine > MaximumSourceLines) throw Error(sourceLine, $"File exceeds {MaximumSourceLines:N0} source lines.");
             if (raw.Length > 4096) throw Error(sourceLine, "Source line exceeds 4096 characters.");
-            var code = RemoveComments(raw, sourceLine).Trim();
-            if (code.Length == 0 || code == "%") continue;
+            var code = RemoveComments(raw, sourceLine, commentBuffer).Trim();
+            if (code.Length == 0 || code.SequenceEqual("%")) continue;
             if (ended) throw Error(sourceLine, "Commands after M2/M30 are not supported. Remove the trailing commands.");
-            var words = ReadWords(code, sourceLine);
-            var values = new Dictionary<char, double>();
-            var groups = new HashSet<string>();
-            var canonical = new StringBuilder();
+            ReadWords(code, sourceLine, words);
+            values.Clear();
+            groups.Clear();
+            canonical.Clear();
             bool dwell = false, endProgram = false, enableOutput = false, enableCoolant = false, initialToolChange = false;
             int? explicitMotion = null;
 
@@ -166,7 +182,7 @@ public static class GCodeParser
                 var value = word.Value;
                 if (letter == 'G')
                 {
-                    if (value != Math.Truncate(value)) throw Error(sourceLine, $"G{word.Number} is not supported.");
+                    if (value != Math.Truncate(value)) throw Error(sourceLine, $"G{code.Slice(word.NumberStart, word.NumberLength).ToString()} is not supported.");
                     string group;
                     switch (value)
                     {
@@ -183,7 +199,7 @@ public static class GCodeParser
                             group = value == 40 ? "cutter compensation" : value == 49 ? "tool offset" : "motion";
                             if (value == 80) explicitMotion = motion = 80;
                             break;
-                        default: throw Error(sourceLine, $"G{word.Number} is not supported by file jobs.");
+                        default: throw Error(sourceLine, $"G{code.Slice(word.NumberStart, word.NumberLength).ToString()} is not supported by file jobs.");
                     }
                     if (!groups.Add(group)) throw Error(sourceLine, $"Conflicting G codes in the {group} group.");
                 }
@@ -196,7 +212,7 @@ public static class GCodeParser
                         case 8: case 9: group = "coolant"; enableCoolant = value == 8; break;
                         case 6: group = "tool change"; initialToolChange = true; break;
                         case 2: case 30: group = "program end"; endProgram = true; break;
-                        default: throw Error(sourceLine, $"M{word.Number} is not supported by file jobs.");
+                        default: throw Error(sourceLine, $"M{code.Slice(word.NumberStart, word.NumberLength).ToString()} is not supported by file jobs.");
                     }
                     if (!groups.Add(group)) throw Error(sourceLine, $"Conflicting M codes in the {group} group.");
                 }
@@ -207,7 +223,8 @@ public static class GCodeParser
                     if (letter == 'N' && (value < 0 || value > 9_999_999 || value != Math.Truncate(value)))
                         throw Error(sourceLine, "N line numbers must be integers between 0 and 9999999.");
                 }
-                if (letter != 'N' && !(letter == 'M' && value == 6)) canonical.Append(letter).Append(word.Number);
+                if (letter != 'N' && !(letter == 'M' && value == 6))
+                    canonical.Append(letter).Append(code.Slice(word.NumberStart, word.NumberLength));
             }
             if (values.TryGetValue('T', out var tool))
             {
@@ -260,7 +277,7 @@ public static class GCodeParser
                 if (hasAxes || hasArc || explicitMotion is not null) throw Error(sourceLine, "G4 dwell cannot share a block with motion.");
                 if (!values.TryGetValue('P', out var delay) || delay < 0 || delay > 86400)
                     throw Error(sourceLine, "G4 requires P seconds between 0 and 86400.");
-                AddTime(position, position, delay);
+                AddTime(~segments.Count, delay);
             }
             else if (values.ContainsKey('P')) throw Error(sourceLine, "P is supported only with G4 dwell.");
 
@@ -330,17 +347,30 @@ public static class GCodeParser
 
             if (!double.IsFinite(seconds) || seconds > TimeSpan.MaxValue.TotalSeconds - 1)
                 throw Error(sourceLine, "Estimated duration is too large.");
-            lines.Add(new(sourceLine, canonical.ToString()));
+            // Most CAM lines are already canonical. Retain a slice of the immutable source instead of
+            // allocating a second string for every command; normalized lines retain their exact wire text.
+            lines.Append(Matches(canonical, raw) ? new GCodeLine(sourceLine, text, rawStart, rawLength) : new GCodeLine(sourceLine, canonical.ToString()));
             ended = endProgram;
         }
+        cancellationToken.ThrowIfCancellationRequested();
         if (lines.Count == 0) throw new FormatException("The file contains no executable G-code.");
-        return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum ?? position, maximum ?? position,
+        var minimum = double.IsPositiveInfinity(minX) ? position : new AxisPosition(minX, minY, minZ);
+        var maximum = double.IsNegativeInfinity(maxX) ? position : new AxisPosition(maxX, maxY, maxZ);
+        return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum, maximum,
             seconds, usedInches, requiresStart, selectedTool, requiresInitialToolSetup, previewIntervals, initialPosition, position);
     }
 
-    private static string RemoveComments(string raw, int sourceLine)
+    private static bool Matches(StringBuilder canonical, ReadOnlySpan<char> source)
     {
-        var result = new StringBuilder();
+        if (canonical.Length != source.Length) return false;
+        for (int i = 0; i < source.Length; i++) if (canonical[i] != source[i]) return false;
+        return true;
+    }
+
+    private static ReadOnlySpan<char> RemoveComments(ReadOnlySpan<char> raw, int sourceLine, StringBuilder result)
+    {
+        if (raw.IndexOfAny('(', ')', ';') < 0) return raw;
+        result.Clear();
         bool comment = false;
         foreach (char ch in raw)
         {
@@ -358,14 +388,14 @@ public static class GCodeParser
             else if (!comment) result.Append(ch);
         }
         if (comment) throw Error(sourceLine, "Unclosed parenthesis comment.");
-        return result.ToString();
+        return result.ToString().AsSpan();
     }
 
-    private sealed record Word(char Letter, string Number, double Value);
+    private readonly record struct Word(char Letter, int NumberStart, int NumberLength, double Value);
 
-    private static List<Word> ReadWords(string code, int sourceLine)
+    private static void ReadWords(ReadOnlySpan<char> code, int sourceLine, List<Word> words)
     {
-        var words = new List<Word>();
+        words.Clear();
         int index = 0;
         while (index < code.Length)
         {
@@ -383,18 +413,41 @@ public static class GCodeParser
                 else if (ch == '.' && !dot) { dot = true; index++; }
                 else break;
             }
-            string number = code[start..index];
+            var number = code[start..index];
             if (!digit || !double.TryParse(number, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
                     CultureInfo.InvariantCulture, out double value) || !double.IsFinite(value))
                 throw Error(sourceLine, $"{letter} requires a finite decimal number (scientific notation is not supported).");
-            words.Add(new(letter, number, value));
+            words.Add(new(letter, start, index - start, value));
         }
-        return words;
     }
 
-    private sealed record Arc(double CenterX, double CenterY, double Radius, double StartAngle, double Sweep);
+    /// <summary>One reusable 26-slot word buffer replaces a dictionary and its backing allocations per block.</summary>
+    private sealed class WordValues
+    {
+        private readonly double[] _values = new double[26];
+        private uint _present;
+        public void Clear() => _present = 0;
+        public bool ContainsKey(char letter) => (_present & (1u << (letter - 'A'))) != 0;
+        public bool TryAdd(char letter, double value)
+        {
+            uint bit = 1u << (letter - 'A');
+            if ((_present & bit) != 0) return false;
+            _present |= bit;
+            _values[letter - 'A'] = value;
+            return true;
+        }
+        public bool TryGetValue(char letter, out double value)
+        {
+            bool present = ContainsKey(letter);
+            value = present ? _values[letter - 'A'] : 0;
+            return present;
+        }
+        public double GetValueOrDefault(char letter) => ContainsKey(letter) ? _values[letter - 'A'] : 0;
+    }
 
-    private static Arc CalculateArc(AxisPosition start, AxisPosition end, Dictionary<char, double> words, double scale,
+    private readonly record struct Arc(double CenterX, double CenterY, double Radius, double StartAngle, double Sweep);
+
+    private static Arc CalculateArc(AxisPosition start, AxisPosition end, WordValues words, double scale,
         bool clockwise, int sourceLine)
     {
         bool radiusMode = words.TryGetValue('R', out double radiusWord);

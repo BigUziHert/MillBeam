@@ -12,6 +12,7 @@ internal static class JobTests
         await StreamsDeclaredToolMetadataAsync();
         await StreamsInitialManualToolSetupAsync();
         await SimulatorToolMetadataDoesNotMoveAsync();
+        await CancelsPreparationBeforeDispatchAsync();
         await HoldsPendingAcknowledgementAndResumesAsync();
         await StopDiscardsJobAndLateAcknowledgementAsync();
         await ErrorAbortsWithoutContinuingAsync();
@@ -108,6 +109,36 @@ internal static class JobTests
         }
         await transport.WriteAsync([0x18]);
         Check((await Send("$G"))[0].Contains(" T0 ", StringComparison.Ordinal), "Reset did not clear tool metadata.");
+    }
+
+    private static async Task CancelsPreparationBeforeDispatchAsync()
+    {
+        var program = Parse("G21G91\nG1F600\n" + string.Concat(Enumerable.Repeat("X0.001\n", 5000)));
+        foreach (bool stop in new[] { true, false })
+        {
+            await WithController(async (c, t) =>
+            {
+                // Pause exactly at the first post-parse write boundary. This does not
+                // depend on parser duration, thread-pool scheduling or a sleep race.
+                t.HoldJobSetupBeforeWrite = true;
+                var run = c.StartJobAsync(program);
+                await t.JobSetupEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Check(c.Job.State == GCodeJobState.Preparing && c.JobProgram is null,
+                    "The preparation gate was not reached before publishing run geometry.");
+                if (stop) await c.StopJobAsync().WaitAsync(TimeSpan.FromSeconds(3));
+                else await c.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
+                await ThrowsAsync(() => run.WaitAsync(TimeSpan.FromSeconds(3)));
+                Check(run.IsCompleted, "The cancelled preparation task did not finish.");
+                Check(!c.Snapshot.Connected && !c.Snapshot.Busy && !c.Job.IsActive && c.JobProgram is null,
+                    "Cancelled preparation retained a live session or published stale geometry.");
+                Check(c.Job.AcknowledgedLines == 0 && c.Job.CurrentSourceLine == 0
+                    && t.ForwardedCommands.All(command => command.StartsWith('$')),
+                    "An obsolete preparation continuation forwarded setup or source commands after cancellation.");
+                Check(t.Realtime.Contains((byte)0x18), "Cancelling the preparation write did not deliver reset.");
+                Check(c.Job.State == (stop ? GCodeJobState.Stopped : GCodeJobState.Failed),
+                    "Cancelled preparation lost its Stop/disconnect result.");
+            });
+        }
     }
 
     private static async Task CompletesOnlyAfterIdleAsync()
@@ -288,7 +319,10 @@ internal static class JobTests
     {
         public SimulatedGrblTransport Inner { get; } = new();
         public ConcurrentQueue<string> Commands { get; } = new();
+        public ConcurrentQueue<string> ForwardedCommands { get; } = new();
         public ConcurrentQueue<byte> Realtime { get; } = new();
+        public bool HoldJobSetupBeforeWrite { get; set; }
+        public TaskCompletionSource<bool> JobSetupEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool NonzeroToolOffset { get; set; }
         public bool IsOpen => Inner.IsOpen;
         public event Action<string>? LineReceived;
@@ -303,11 +337,22 @@ internal static class JobTests
         public Task OpenAsync(CancellationToken ct = default) => Inner.OpenAsync(ct);
         public Task CloseAsync() => Inner.CloseAsync();
         public ValueTask DisposeAsync() => Inner.DisposeAsync();
-        public Task WriteAsync(byte[] data, CancellationToken ct = default)
+        public async Task WriteAsync(byte[] data, CancellationToken ct = default)
         {
             if (data.Length == 1) Realtime.Enqueue(data[0]);
-            else Commands.Enqueue(Encoding.ASCII.GetString(data).Trim());
-            return Inner.WriteAsync(data, ct);
+            else
+            {
+                var command = Encoding.ASCII.GetString(data).Trim();
+                Commands.Enqueue(command);
+                if (HoldJobSetupBeforeWrite && command == "M5 M9 G21 G90 G17 G94 G54 G40 G49 G80 S0")
+                {
+                    JobSetupEntered.TrySetResult(true);
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                }
+                ct.ThrowIfCancellationRequested();
+                ForwardedCommands.Enqueue(command);
+            }
+            await Inner.WriteAsync(data, ct).ConfigureAwait(false);
         }
     }
 }

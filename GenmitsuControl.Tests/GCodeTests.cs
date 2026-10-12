@@ -7,6 +7,7 @@ internal static class GCodeTests
     public static Task RunAsync()
     {
         CommentsModalLinesAndSourceNumbers();
+        CommandSlicesAndLineBoundaries();
         InchAndIncrementalCoordinates();
         ArcsAndHelices();
         DurationAndStartingPosition();
@@ -14,6 +15,7 @@ internal static class GCodeTests
         SingleToolCamFiles();
         InitialManualToolSetup();
         LargeCamFiles();
+        CancelledParsing();
         RejectUnsupportedAndMalformedFiles();
         ValidateLimitsAndImmutability();
         return Task.CompletedTask;
@@ -126,10 +128,43 @@ internal static class GCodeTests
         Reject("G21G90\nG0X" + new string('0', 80), 2);
         Reject("G21G90\n(" + new string('a', 4096) + ")", 2);
         Reject("G21G90\n" + new string('\n', GCodeParser.MaximumSourceLines), GCodeParser.MaximumSourceLines + 1);
-        try { Parse(new string(' ', GCodeParser.MaximumFileCharacters + 1)); throw new Exception("Oversized file accepted."); }
-        catch (FormatException) { }
-        // Large-radius circles have enough subdivisions to trigger the geometry cap well below the source-line limit.
-        Reject("G21G90\nG0X100000Y0\n" + string.Concat(Enumerable.Repeat("G3I-100000F100\n", 300)), 70, new(0, 0, 0), requireExactLine: false);
+        // Full 128 MiB/5-million-segment allocation limits are exercised by RunLargeFileRegression,
+        // so the normal suite does not need hundreds of megabytes just to validate a rejection.
+    }
+
+    private static void CommandSlicesAndLineBoundaries()
+    {
+        const string source = "(header)\r\nG21G90\rG0X1\nN20 g1 X2 F60 ; cut\r\nG4P2\nM30";
+        var program = Parse(source);
+        var expected = new[] { new GCodeLine(2, "G21G90"), new GCodeLine(3, "G0X1"), new GCodeLine(4, "G1X2F60"),
+            new GCodeLine(5, "G4P2"), new GCodeLine(6, "M30") };
+        Check(program.SourceText == source && program.Lines.SequenceEqual(expected), "Source slices changed line boundaries or normalized commands.");
+        for (int i = 0; i < expected.Length; i++)
+            Check(program.Lines[i] == expected[i] && program.Lines[i].GetHashCode() == expected[i].GetHashCode(),
+                "Command equality/hash must use source line and wire text, not source storage identity.");
+        Check(program.Lines[1] != new GCodeLine(4, "G0X1") && program.Lines[1] != new GCodeLine(3, "G0X2"),
+            "Command equality ignored source line or command content.");
+        Check(((IList<GCodeLine>)program.Lines).IndexOf(expected[2]) == 2, "Read-only command lookup lost value equality.");
+        var copy = new GCodeLine[program.Lines.Count + 1];
+        ((IList<GCodeLine>)program.Lines).CopyTo(copy, 1);
+        Check(copy.Skip(1).SequenceEqual(expected), "Read-only command copying lost entries.");
+        var reparsed = GCodeParser.Parse(source, "sample.nc", new(100, 200, 300));
+        Check(reparsed.Lines.SequenceEqual(program.Lines), "Reparse command slices differ from import commands.");
+    }
+
+    private static void CancelledParsing()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        try
+        {
+            GCodeParser.Parse("G21G90\nG0X1", "cancel.nc", cancellationToken: cancellation.Token);
+            throw new Exception("A canceled import was parsed and returned as a usable program.");
+        }
+        catch (OperationCanceledException error)
+        {
+            Check(error.CancellationToken == cancellation.Token, "Parsing lost the caller's cancellation token.");
+        }
     }
 
     private static void FeedTimedPreviewWithDwells()
@@ -245,6 +280,49 @@ internal static class GCodeTests
         Position(program.GetPreviewPosition(TimeSpan.FromSeconds(150)), 150, 0, 0);
         Position(program.GetPreviewPosition(TimeSpan.MaxValue), 300, 0, 0);
         Check(program.Lines[^1].SourceLine == moves + 3, "Large file lost original source-line mapping.");
+        foreach (int index in new[] { 4095, 4096, 8191, 8192, moves - 1 })
+        {
+            Check(program.Lines[index + 3] == new GCodeLine(index + 4, "X.001"), "Chunked command storage lost a boundary entry.");
+            Near(program.Segments[index].End.X, (index + 1) * .001, .00001);
+        }
+        var overnight = Parse("G21G90\nG1X432F.6", new(0, 0, 0));
+        Near(overnight.EstimatedDuration.TotalHours, 12, .000001);
+        Position(overnight.GetPreviewPosition(TimeSpan.FromHours(6)), 216, 0, 0);
+    }
+
+    /// <summary>Opt-in stress regression for the benchmark harness; intentionally excluded from the routine suite.</summary>
+    public static void RunLargeFileRegression(int moves = 2_000_000)
+    {
+        var source = CreateSyntheticLongJob(moves);
+        var program = Parse(source, new(0, 0, 0));
+        Check(program.Lines.Count == moves + 3 && program.Segments.Count == moves, "Multi-million-line file was truncated.");
+        Check(program.Lines[^1] == new GCodeLine(moves + 3, "X.0078125"), "The last executable command or source line was lost.");
+        Near(program.EstimatedDuration.TotalSeconds, TimeSpan.FromHours(12).TotalSeconds, .01);
+        Position(program.Min, 0, 0, 0);
+        Position(program.Max, moves / 128.0, 0, 0);
+        Near(program.GetPreviewPosition(TimeSpan.FromHours(6)).X, moves / 256.0, .01);
+        Position(program.GetPreviewPosition(program.EstimatedDuration), moves / 128.0, 0, 0);
+        // Validation must still inspect every command, including unsupported operations beyond the old cap.
+        Reject(source + "G55\n", moves + 4, new(0, 0, 0));
+        try { Parse(new string(' ', GCodeParser.MaximumFileCharacters + 1)); throw new Exception("Oversized file accepted."); }
+        catch (FormatException) { }
+        // Expanding arcs must respect the geometry cap even when the input text remains small.
+        Reject("G21G90\nG0X100000Y0\n" + string.Concat(Enumerable.Repeat("G3I-100000F100\n", 3000)),
+            1, new(0, 0, 0), requireExactLine: false, messageContains: "segment limit");
+    }
+
+    public static string CreateSyntheticLongJob(int moves)
+    {
+        if (moves < 1 || moves > GCodeParser.MaximumSourceLines - 3) throw new ArgumentOutOfRangeException(nameof(moves));
+        string feed = (moves / 128.0 / 720).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        string header = $"G21G91\nT1\nG1F{feed}\n";
+        const string row = "X.0078125\n";
+        return string.Create(header.Length + moves * row.Length, (header, moves), static (destination, state) =>
+        {
+            state.header.AsSpan().CopyTo(destination);
+            int offset = state.header.Length;
+            for (int i = 0; i < state.moves; i++, offset += row.Length) row.AsSpan().CopyTo(destination[offset..]);
+        });
     }
 
     private static GCodeProgram Parse(string text, AxisPosition? start = null) => GCodeParser.Parse(text, "sample.nc", start);

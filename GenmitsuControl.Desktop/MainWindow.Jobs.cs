@@ -24,6 +24,7 @@ public partial class MainWindow
     private bool _importing, _jobControlPending, _jobWasActive;
     private string? _jobImportError, _confirmedSetup;
     private GrblController? _confirmationController;
+    private CancellationTokenSource? _jobImportCancellation;
 
     private void InitializeJobWorkspace()
     {
@@ -37,6 +38,7 @@ public partial class MainWindow
 
     private async void ImportJob_Click(object sender, RoutedEventArgs e)
     {
+        if (_importing) { CancelJobImport(); return; }
         if (!CanImportJob) return;
         var dialog = new OpenFileDialog
         {
@@ -56,14 +58,16 @@ public partial class MainWindow
             // Reject before allocating a large file; the parser also enforces
             // character, source-line, command-length and geometry limits.
             if (new FileInfo(path).Length > GCodeParser.MaximumFileCharacters)
-                throw new FormatException("G-code files must be no larger than 8 MB.");
-            return (await File.ReadAllTextAsync(path), Path.GetFileName(path));
+                throw new FormatException($"G-code files must be no larger than {GCodeParser.MaximumFileCharacters / (1024 * 1024)} MB.");
+            return (await File.ReadAllTextAsync(path, _jobImportCancellation?.Token ?? default), Path.GetFileName(path));
         });
     }
 
     private async Task LoadJobAsync(Func<Task<(string Text, string Name)>> read)
     {
         if (!CanImportJob) return;
+        using var cancellation = new CancellationTokenSource();
+        _jobImportCancellation = cancellation;
         _importing = true;
         _jobImportError = null;
         _localError = null;
@@ -79,7 +83,9 @@ public partial class MainWindow
             var input = await read();
             // Import is anchored to a neutral origin. Before running it is
             // rebuilt from the actual reported work position.
-            var parsed = await Task.Run(() => GCodeParser.Parse(input.Text, input.Name));
+            var parsed = await Task.Run(() => GCodeParser.Parse(input.Text, input.Name,
+                cancellationToken: cancellation.Token), cancellation.Token);
+            cancellation.Token.ThrowIfCancellationRequested();
             if (!parsed.HasMotion) throw new FormatException("The file contains no supported toolpath moves.");
             if (_closing) return;
             _program = parsed;
@@ -90,13 +96,24 @@ public partial class MainWindow
             if (parsed.RequiresInitialToolSetup)
                 AppendLog($"[Job] Initial M6 handled as manual setup: install tool T{parsed.ToolNumber} before starting. M6 will not be sent to the controller.");
         }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            AppendLog("[Job] Import canceled.");
+        }
         catch (Exception ex)
         {
             _jobImportError = ex.Message;
             AppendLog("[Job] Import failed: " + ex.Message);
         }
-        finally { _importing = false; if (!_closing) RenderJobState(); }
+        finally
+        {
+            _jobImportCancellation = null;
+            _importing = false;
+            if (!_closing) RenderJobState();
+        }
     }
+
+    private void CancelJobImport() => _jobImportCancellation?.Cancel();
 
     private async void DemoJob_Click(object sender, RoutedEventArgs e) =>
         await LoadJobAsync(() => Task.FromResult((ExampleProgram(), "pocket-example.nc")));
@@ -145,11 +162,9 @@ public partial class MainWindow
         StopPreview();
         await RunUiAsync(async () =>
         {
-            var start = controller.Snapshot.WorkPosition ?? throw new InvalidOperationException("Wait for fresh work coordinates.");
-            _program = program = GCodeParser.Parse(program.SourceText, program.Name, start);
             _runProgram = program;
-            JobViewer.SetProgram(program);
-            JobViewer.SetToolPosition(start);
+            // The controller validates once in the background against fresh coordinates.
+            // RenderJobState adopts its exact run geometry when preparation finishes.
             _jobClock.Restart();
             try { await controller.StartJobAsync(program); }
             finally
@@ -203,7 +218,7 @@ public partial class MainWindow
         var s = _controller?.Snapshot;
         var job = _controller?.Job;
         bool active = job?.IsActive == true;
-        if (active && _controller?.JobProgram is { } actualProgram && !ReferenceEquals(actualProgram, _displayedRunProgram))
+        if (_runProgram is not null && _controller?.JobProgram is { } actualProgram && !ReferenceEquals(actualProgram, _displayedRunProgram))
         {
             _program = _runProgram = _displayedRunProgram = actualProgram;
             JobViewer.SetProgram(actualProgram);
@@ -216,7 +231,9 @@ public partial class MainWindow
         _jobWasActive = active;
         bool ready = _program is not null && s?.CanMutate == true && s.ModeVerified
             && s.ActiveCoordinateSystem == "G54" && s.WorkPosition is not null && !_uiBusy && !_importing;
-        ImportJobButton.IsEnabled = DemoJobButton.IsEnabled = CanImportJob;
+        ImportJobButton.Content = _importing ? "Cancel import" : "Import G-code";
+        ImportJobButton.IsEnabled = !_closing && (_importing || CanImportJob);
+        DemoJobButton.IsEnabled = CanImportJob;
         WorkZeroCheck.IsEnabled = ready && !active;
         bool manualToolSetup = _program?.RequiresInitialToolSetup == true;
         WorkZeroCheck.Content = manualToolSetup ? $"Work zero & T{_program!.ToolNumber} installed" : "Work zero & tool checked";

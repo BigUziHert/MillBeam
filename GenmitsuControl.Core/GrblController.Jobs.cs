@@ -77,7 +77,10 @@ public sealed partial class GrblController
                 RequireJobStartLocked(parameters);
                 start = _work!;
             }
-            var validated = GCodeParser.Parse(program.SourceText, program.Name, start);
+            // Validation can cover millions of lines. Keep it cancellable and off the caller's
+            // synchronization context; Stop/disconnect must remain responsive while preparing.
+            var validated = await Task.Run(() => GCodeParser.Parse(program.SourceText, program.Name, start,
+                linked.Token), linked.Token).ConfigureAwait(false);
             if (!validated.HasMotion || validated.Lines.Count == 0)
                 throw new InvalidOperationException("The file does not contain a supported toolpath.");
 

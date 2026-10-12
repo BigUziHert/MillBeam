@@ -33,11 +33,13 @@ The runner sends one acknowledged command at a time. The progress bar counts com
 
 Initial offline previews assume a starting work position of `(0,0,0)`, described in File details. Before running, the core rebuilds the exact approach geometry from freshly reported work coordinates and the viewer uses that validated program. Estimates include programmed feed and dwell, assume 1,000 mm/min rapid travel, and exclude acceleration. They are approximate; neither the viewer nor file validation is a collision or machine-envelope check.
 
+Large files load and validate in the background; **Cancel import** replaces the import button while loading. The viewer caches its path image so playback and cube hover remain lightweight. Rotating and zooming use a simpler preview while interacting, then refine it when you stop. Display simplification preserves separate cutting/travel paths and their endpoints; zooming in reveals finer detail. The full source commands, machining coordinates, feed rates, and estimated timeline remain unchanged. Controller updates and console output are batched so a long run does not fill the UI queue. Diagnostic history is bounded; if the display queue overflows, the log reports omitted entries.
+
 File jobs support `G0/G1`, XY-plane `G2/G3` arcs (I/J or signed R, including helical Z), `G17`, `G20/G21`, `G90/G91`, `G94`, `G54`, `G4 P...`, `F/S`, `M3/M4/M5`, `M8/M9`, and terminal `M2/M30`. `G40/G49/G80` are accepted only as startup cancellations. A single startup tool declaration (`T0` through `T255`) is retained as GRBL metadata; it does not physically change a tool. Repeating that tool number is allowed; selecting another tool requires separate per-tool files.
 
 An initial `T1 M6` (or `T1` followed by `M6`) is treated as manual tool setup. Install the indicated tool before starting and confirm the existing setup checkbox, which names that tool. The import message, File details, and console identify the manual setup; `M6` is removed from the transmitted commands because GRBL does not perform tool changes. Only one initial `M6` is accepted, before any motion command or spindle/coolant activation, with no other commands in its block apart from `T` and a line number. Later or repeated tool changes are rejected. The original file and source line numbers remain intact.
 
-Declare units and positioning before movement, feed before cutting moves, and speed before enabling output. Temporary G92/tool-length offsets must already be zero at job start. Other unsupported commands, canned cycles, planes/work systems, offset writes, expressions, and malformed input are rejected with a source line. Files are limited to 8 MB, 500,000 source lines, 500,000 preview segments, and GRBL's 79-character command limit. An invalid import clears the previously loaded file.
+Declare units and positioning before movement, feed before cutting moves, and speed before enabling output. Temporary G92/tool-length offsets must already be zero at job start. Other unsupported commands, canned cycles, planes/work systems, offset writes, expressions, and malformed input are rejected with a source line. File imports are limited to 128 MiB, 5,000,000 source lines, 5,000,000 preview segments, and GRBL's 79-character command limit. Job duration itself has no 12-hour limit; file size and move count determine resource use. An invalid import clears the previously loaded file.
 
 The included example has spindle/laser output off, but **Start Job still commands motion**. Use the Simulator for initial review. The simulator checks job sequencing and controls, not real machining time, cut quality, or physical stopping behavior.
 
@@ -128,6 +130,12 @@ The portable release is written to `release/win-x64`. `System.IO.Ports` is the o
 ```powershell
 ./GenmitsuControl.Desktop/bin/Release/net8.0-windows/MillBeam.exe --smoke-test ./ui-test-results
 ./GenmitsuControl.Desktop/bin/Release/net8.0-windows/MillBeam.exe --job-ui-test ./ui-test-results/jobs
+```
+
+An opt-in performance check exercises a generated two-million-move, roughly 12-hour carving and optional local files. It records import allocations, redraw/camera timings, dispatcher responsiveness, cancellation, stale-render rejection, and bounded console behavior without connecting hardware:
+
+```powershell
+./release/gcode-workspace-v6/MillBeam.exe --performance-test ./ui-test-results/performance "C:\path\to\project.nc"
 ```
 
 The smoke test connects to the simulator, operates the actual UI buttons through mode and datum changes, errors and mismatched settings, jogging, pause/resume, cancellation, homing, Work return, stop, and disconnect. It also checks branding, icon resources, the single disconnected badge, and complete-control visibility at normal, maximized, and compact sizes, and saves preview PNGs and logs before closing. Hardware verification with the user's controller is still required; automated tests do not establish physical stopping performance, a collision-free return path, or validate the selected acceleration on the machine.

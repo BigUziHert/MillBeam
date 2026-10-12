@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -23,6 +24,23 @@ public partial class MainWindow : Window
     private GrblController? _controller;
     private SimulatedGrblTransport? _activeSimulator;
     private readonly StringBuilder _log = new();
+    private readonly StringBuilder _consoleLog = new();
+    private readonly StringBuilder _consoleAppend = new();
+    private readonly object _controllerLogGate = new();
+    private readonly Queue<(GrblController Source, string Entry, bool Status)> _pendingControllerLogs = new();
+    private const int MaximumPendingLogLines = 2048;
+    private const int MaximumPendingLogCharacters = 256_000;
+    private int _pendingLogCharacters, _pendingStateRefresh;
+    private long _lastStateRenderTimestamp;
+    private long _controllerLogEnqueuedCount, _controllerLogDroppedCount, _stateNotificationCount;
+    private int _unreportedDroppedLogs;
+    private bool _consoleNeedsRebuild;
+    internal long UiStateRenderCount { get; private set; }
+    internal long UiConsoleBatchCount { get; private set; }
+    internal long ControllerLogEnqueuedCount => Interlocked.Read(ref _controllerLogEnqueuedCount);
+    internal long ControllerLogDroppedCount => Interlocked.Read(ref _controllerLogDroppedCount);
+    internal long ControllerStateNotificationCount => Interlocked.Read(ref _stateNotificationCount);
+    internal int PendingControllerLogCount { get { lock (_controllerLogGate) return _pendingControllerLogs.Count; } }
     private readonly DispatcherTimer _uiTimer;
     private bool _uiBusy;
     private bool _pauseResumeInProgress;
@@ -41,12 +59,22 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         InitializeJobWorkspace();
+        ConsoleExpander.Expanded += (_, _) => FlushConsoleOutput();
         UpdateUnitInputs(new[] { 1d, 500d, 1d, 500d });
         RefreshPorts();
         AppendLog("Ready. Connect to a GRBL 1.1 controller, or select Simulator to explore.");
         RenderState();
-        _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        _uiTimer.Tick += (_, _) => RenderState();
+        // Serial traffic never posts one dispatcher operation per response. Input and
+        // Stop stay ahead of this bounded, background-priority presentation work.
+        _uiTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+        _uiTimer.Tick += (_, _) =>
+        {
+            FlushPendingControllerLogs();
+            if (Volatile.Read(ref _pendingStateRefresh) != 0
+                || Stopwatch.GetElapsedTime(_lastStateRenderTimestamp) >= TimeSpan.FromMilliseconds(250))
+                RenderState();
+            else FlushConsoleOutput();
+        };
         _uiTimer.Start();
     }
 
@@ -106,11 +134,8 @@ public partial class MainWindow : Window
         IGrblTransport transport = _activeSimulator is not null ? _activeSimulator : new SerialGrblTransport(port);
         _controller = new GrblController(transport);
         var connectedController = _controller;
-        _controller.Log += line => Dispatcher.BeginInvoke(new Action(() => AppendLog(line)));
-        _controller.StateChanged += () => Dispatcher.BeginInvoke(new Action(() =>
-        {
-            if (ReferenceEquals(_controller, connectedController)) RenderState();
-        }));
+        _controller.Log += line => QueueControllerLog(connectedController, line);
+        _controller.StateChanged += () => QueueControllerStateRefresh(connectedController);
         AppendLog(_usingSimulator ? "SIMULATOR: fresh demo session. No serial port is opened and no physical machine is controlled." : $"Opening {port} at 115200 baud, 8-N-1.");
         await _controller.ConnectAsync();
     });
@@ -287,24 +312,114 @@ public partial class MainWindow : Window
         RenderState();
     }
 
-    private void AppendLog(string line)
+    private void QueueControllerStateRefresh(GrblController source)
     {
-        string entry = $"{DateTime.Now:HH:mm:ss.fff}  {line}";
-        _log.AppendLine(entry);
-        if (_log.Length > 1_000_000) _log.Remove(0, _log.Length - 800_000);
-        bool status = line.Contains('<') && line.Contains('|') && line.Contains('>');
-        if (status && ShowStatusCheck.IsChecked != true) return;
-        if (ConsoleOutput.Text.Length > 150_000) ConsoleOutput.Text = ConsoleOutput.Text[^100_000..];
-        ConsoleOutput.AppendText(entry + Environment.NewLine);
-        ConsoleOutput.ScrollToEnd();
+        if (Volatile.Read(ref _closing) || !ReferenceEquals(Volatile.Read(ref _controller), source)) return;
+        Interlocked.Increment(ref _stateNotificationCount);
+        Interlocked.Exchange(ref _pendingStateRefresh, 1);
     }
 
-    private void ClearLog_Click(object sender, RoutedEventArgs e) { _log.Clear(); ConsoleOutput.Clear(); }
+    private void QueueControllerLog(GrblController source, string line)
+    {
+        if (Volatile.Read(ref _closing) || !ReferenceEquals(Volatile.Read(ref _controller), source)) return;
+        // The protocol keeps the original line; this cap only bounds diagnostic presentation.
+        if (line.Length > 32_000) line = line[..32_000] + " … [log line truncated]";
+        string entry = $"{DateTime.Now:HH:mm:ss.fff}  {line}";
+        bool status = line.Contains('<') && line.Contains('|') && line.Contains('>');
+        lock (_controllerLogGate)
+        {
+            if (_closing || !ReferenceEquals(_controller, source)) return;
+            while (_pendingControllerLogs.Count >= MaximumPendingLogLines
+                || _pendingLogCharacters + entry.Length > MaximumPendingLogCharacters)
+            {
+                _pendingLogCharacters -= _pendingControllerLogs.Dequeue().Entry.Length;
+                _unreportedDroppedLogs++;
+                Interlocked.Increment(ref _controllerLogDroppedCount);
+            }
+            _pendingControllerLogs.Enqueue((source, entry, status));
+            _pendingLogCharacters += entry.Length;
+            Interlocked.Increment(ref _controllerLogEnqueuedCount);
+        }
+    }
+
+    private void FlushPendingControllerLogs()
+    {
+        (GrblController Source, string Entry, bool Status)[] pending;
+        int dropped;
+        lock (_controllerLogGate)
+        {
+            if (_pendingControllerLogs.Count == 0 && _unreportedDroppedLogs == 0) return;
+            pending = _pendingControllerLogs.ToArray();
+            _pendingControllerLogs.Clear();
+            _pendingLogCharacters = 0;
+            dropped = _unreportedDroppedLogs;
+            _unreportedDroppedLogs = 0;
+        }
+        if (dropped > 0)
+            AppendLogEntry($"{DateTime.Now:HH:mm:ss.fff}  [Log] {dropped:N0} older display entries omitted while the UI was busy. Controller commands are unaffected.", false);
+        foreach (var item in pending)
+            if (ReferenceEquals(_controller, item.Source)) AppendLogEntry(item.Entry, item.Status);
+    }
+
+    private void AppendLog(string line)
+    {
+        FlushPendingControllerLogs();
+        AppendLogEntry($"{DateTime.Now:HH:mm:ss.fff}  {line}", line.Contains('<') && line.Contains('|') && line.Contains('>'));
+    }
+
+    private void AppendLogEntry(string entry, bool status)
+    {
+        _log.AppendLine(entry);
+        if (_log.Length > 1_000_000) _log.Remove(0, _log.Length - 800_000);
+        if (status && ShowStatusCheck.IsChecked != true) return;
+        _consoleLog.AppendLine(entry);
+        if (_consoleLog.Length > 150_000)
+        {
+            _consoleLog.Remove(0, _consoleLog.Length - 100_000);
+            _consoleNeedsRebuild = true;
+            _consoleAppend.Clear();
+        }
+        else if (!_consoleNeedsRebuild)
+        {
+            _consoleAppend.AppendLine(entry);
+            if (_consoleAppend.Length > 32_000)
+            {
+                _consoleNeedsRebuild = true;
+                _consoleAppend.Clear();
+            }
+        }
+    }
+
+    private void FlushConsoleOutput()
+    {
+        if (ConsoleExpander.IsExpanded != true || (!_consoleNeedsRebuild && _consoleAppend.Length == 0)) return;
+        if (_consoleNeedsRebuild) ConsoleOutput.Text = _consoleLog.ToString();
+        else ConsoleOutput.AppendText(_consoleAppend.ToString());
+        _consoleAppend.Clear();
+        _consoleNeedsRebuild = false;
+        ConsoleOutput.ScrollToEnd();
+        UiConsoleBatchCount++;
+    }
+
+    private void ClearLog_Click(object sender, RoutedEventArgs e)
+    {
+        lock (_controllerLogGate)
+        {
+            _pendingControllerLogs.Clear();
+            _pendingLogCharacters = _unreportedDroppedLogs = 0;
+        }
+        _log.Clear();
+        _consoleLog.Clear();
+        _consoleAppend.Clear();
+        _consoleNeedsRebuild = false;
+        ConsoleOutput.Clear();
+    }
     private void SaveLog_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new SaveFileDialog { Title = "Save controller log", FileName = $"MillBeam-{DateTime.Now:yyyyMMdd-HHmmss}.txt", Filter = "Text log (*.txt)|*.txt" };
         if (dialog.ShowDialog(this) == true)
         {
+            FlushPendingControllerLogs();
             try { File.WriteAllText(dialog.FileName, _log.ToString()); }
             catch (Exception ex) { ShowError(ex); }
         }
@@ -312,6 +427,10 @@ public partial class MainWindow : Window
 
     private void RenderState()
     {
+        Interlocked.Exchange(ref _pendingStateRefresh, 0);
+        _lastStateRenderTimestamp = Stopwatch.GetTimestamp();
+        UiStateRenderCount++;
+        FlushPendingControllerLogs();
         var s = _controller?.Snapshot;
         bool connected = s?.Connected == true;
         bool busy = _uiBusy || s?.Busy == true;
@@ -406,6 +525,7 @@ public partial class MainWindow : Window
         G54X.Text = Coord(offset?.X); G54Y.Text = Coord(offset?.Y); G54Z.Text = Coord(offset?.Z);
         RenderJobState();
         FitLayout();
+        FlushConsoleOutput();
     }
 
     private string Coord(double? value) => value is { } millimeters
@@ -421,6 +541,12 @@ public partial class MainWindow : Window
         IsEnabled = false;
         _uiTimer.Stop();
         StopPreview();
+        CancelJobImport();
+        lock (_controllerLogGate)
+        {
+            _pendingControllerLogs.Clear();
+            _pendingLogCharacters = _unreportedDroppedLogs = 0;
+        }
         try { if (_controller is not null) await _controller.DisposeAsync(); }
         catch (Exception ex) { AppendLog("ERROR closing connection: " + ex.Message); }
         finally

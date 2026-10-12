@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
+using System.Windows.Threading;
 using GenmitsuControl.Core;
 
 namespace GenmitsuControl.Desktop;
@@ -12,19 +14,14 @@ namespace GenmitsuControl.Desktop;
 /// </summary>
 public sealed partial class ToolpathViewer : FrameworkElement
 {
-    private const int MaximumDrawnSegments = 500_000;
     private const string ViewportHelp = "Drag to orbit · Mouse wheel to zoom · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
     private static readonly Brush BackgroundBrush = Brush("#F3F9FF");
     private static readonly Brush InkBrush = Brush("#193853");
     private static readonly Brush MutedBrush = Brush("#6C859A");
-    private static readonly Brush CutBrush = Brush("#008CAD");
-    private static readonly Brush RapidBrush = Brush("#A5B8C7");
     private static readonly Brush PreviewBrush = Brush("#F5A623");
     private static readonly Brush LiveBrush = Brush("#125CD8");
     private static readonly Pen GridPen = Pen("#DCE7EF", 0.7);
     private static readonly Pen ZeroGridPen = Pen("#C3D5E2", 1);
-    private static readonly Pen CutPen = FrozenPen(CutBrush, 1.6);
-    private static readonly Pen RapidPen = FrozenPen(RapidBrush, 1, DashStyles.Dash);
     private static readonly Typeface TextTypeface = new("Segoe UI");
 
     public static readonly DependencyProperty ShowRapidsProperty = DependencyProperty.Register(
@@ -59,9 +56,26 @@ public sealed partial class ToolpathViewer : FrameworkElement
     private Point? _dragStart;
     private bool _panning;
     private bool _geometryDirty = true;
-    private int _segmentStride = 1;
-    private StreamGeometry? _cutGeometry;
-    private StreamGeometry? _rapidGeometry;
+    private ToolpathRenderWorker? _renderWorker;
+    private ToolpathRenderWorker.Frame? _pathFrame;
+    private CancellationTokenSource _programRenderCancellation = new();
+    private CancellationTokenSource? _viewRenderCancellation;
+    private Task _renderTask = Task.CompletedTask;
+    private readonly DispatcherTimer _detailTimer;
+    private bool _interactiveRender;
+    private bool _renderSuspended;
+    private bool _renderAwaiting;
+    private bool _renderRequestInteractive;
+    private string? _renderError;
+
+    internal bool RenderPending => !_renderSuspended && (_geometryDirty || _renderAwaiting);
+    internal long RequestedRenderVersion { get; private set; }
+    internal long PublishedRenderVersion { get; private set; }
+    internal long DesiredViewVersion { get; private set; }
+    internal long PublishedViewVersion { get; private set; }
+    internal int RenderedSegmentCount => _pathFrame?.Segments ?? 0;
+    internal double RenderMilliseconds => _pathFrame?.Milliseconds ?? 0;
+    internal double RenderPixelError => _pathFrame?.PixelError ?? 0;
 
     public ToolpathViewer()
     {
@@ -71,10 +85,49 @@ public sealed partial class ToolpathViewer : FrameworkElement
         MinWidth = 120;
         MinHeight = 150;
         ToolTip = ViewportHelp;
+        _detailTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromMilliseconds(160) };
+        _detailTimer.Tick += (_, _) =>
+        {
+            if (IsMouseCaptured) return;
+            EndInteractiveRender();
+        };
+        Unloaded += (_, _) =>
+        {
+            _renderSuspended = true;
+            _renderAwaiting = false;
+            _interactiveRender = false;
+            _detailTimer.Stop();
+            _programRenderCancellation.Cancel();
+            _viewRenderCancellation?.Cancel();
+            _renderWorker?.Dispose();
+            _renderWorker = null;
+        };
+        Loaded += (_, _) =>
+        {
+            _renderSuspended = false;
+            if (_programRenderCancellation.IsCancellationRequested)
+            {
+                _programRenderCancellation.Dispose();
+                _programRenderCancellation = new CancellationTokenSource();
+            }
+            InvalidateGeometry();
+        };
     }
 
     public void SetProgram(GCodeProgram? program)
     {
+        _programRenderCancellation.Cancel();
+        _programRenderCancellation.Dispose();
+        _programRenderCancellation = new CancellationTokenSource();
+        _viewRenderCancellation?.Cancel();
+        _renderAwaiting = false;
+        _renderRequestInteractive = false;
+        _renderWorker?.Dispose();
+        _renderWorker = null;
+        _pathFrame = null;
+        _renderError = null;
+        _interactiveRender = false;
+        _detailTimer.Stop();
         _program = program;
         _toolPosition = null;
         _previewPosition = null;
@@ -138,14 +191,19 @@ public sealed partial class ToolpathViewer : FrameworkElement
         if (ActualWidth < 1 || ActualHeight < 1) return;
         dc.DrawRectangle(BackgroundBrush, null, new Rect(RenderSize));
         UpdateScale();
+        if (_geometryDirty && !_renderSuspended) RequestPathRender();
         DrawGrid(dc);
 
         if (_program is { HasMotion: true })
         {
-            if (_geometryDirty) RebuildGeometry();
-            if (ShowRapids && _rapidGeometry is not null) dc.DrawGeometry(null, RapidPen, _rapidGeometry);
-            if (_cutGeometry is not null) dc.DrawGeometry(null, CutPen, _cutGeometry);
-            DrawMarker(dc);
+            if (_pathFrame is { } frame)
+            {
+                // These frozen bitmaps are retained between overlay updates.
+                // Marker movement and cube hover never re-rasterize the path.
+                if (ShowRapids) dc.DrawImage(frame.Rapids, new Rect(RenderSize));
+                dc.DrawImage(frame.Cuts, new Rect(RenderSize));
+            }
+            if (!RenderPending) DrawMarker(dc);
         }
         else
         {
@@ -154,34 +212,100 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
         DrawViewCube(dc);
         DrawText(dc, $"Work coordinates · {(DisplayInches ? "in" : "mm")}", 12, 16, 13, MutedBrush);
-        if (_segmentStride > 1 && _program is { HasMotion: true })
-            DrawText(dc, $"Large-file preview · every {_segmentStride}th move shown", 11, 16, ActualHeight - 27, MutedBrush);
+        if (_program is { HasMotion: true })
+        {
+            var status = _renderError ?? (RenderPending ? "Updating preview…" : _pathFrame is not null && _program.Segments.Count >= 30_000
+                ? "Adaptive preview · zoom in for detail" : null);
+            if (status is not null) DrawText(dc, status, 11, 16, ActualHeight - 27, MutedBrush);
+        }
     }
 
-    private void RebuildGeometry()
+    /// <summary>Waits for the latest requested camera, never an obsolete pending frame.</summary>
+    internal async Task WaitForRenderAsync()
     {
-        var cuts = new StreamGeometry();
-        var rapids = new StreamGeometry();
-        using (var cutContext = cuts.Open())
-        using (var rapidContext = rapids.Open())
+        if (_interactiveRender && !IsMouseCaptured)
+            EndInteractiveRender();
+        while (!_renderSuspended)
         {
-            if (_program is not null)
+            if (_geometryDirty) { UpdateScale(); RequestPathRender(); }
+            var pending = _renderTask;
+            await pending;
+            if (!_geometryDirty && ReferenceEquals(pending, _renderTask))
             {
-                _segmentStride = Math.Max(1, (int)Math.Ceiling(_program.Segments.Count / (double)MaximumDrawnSegments));
-                for (int index = 0; index < _program.Segments.Count; index += _segmentStride)
-                {
-                    var segment = _program.Segments[index];
-                    var context = segment.Rapid ? rapidContext : cutContext;
-                    context.BeginFigure(Project(segment.Start), false, false);
-                    context.LineTo(Project(segment.End), true, false);
-                }
+                if (_renderError is not null) throw new InvalidOperationException(_renderError);
+                return;
             }
         }
-        cuts.Freeze();
-        rapids.Freeze();
-        _cutGeometry = cuts;
-        _rapidGeometry = rapids;
+    }
+
+    private void RequestPathRender()
+    {
+        // Input may arrive much faster than even a coarse frame can finish.
+        // Keep only the desired camera dirty while one interactive frame runs.
+        if (_interactiveRender && _renderAwaiting && _renderRequestInteractive
+            && _viewRenderCancellation?.IsCancellationRequested == false) return;
         _geometryDirty = false;
+        _viewRenderCancellation?.Cancel();
+        _viewRenderCancellation?.Dispose();
+        _viewRenderCancellation = new CancellationTokenSource();
+        var version = ++RequestedRenderVersion;
+        var viewVersion = DesiredViewVersion;
+        if (_program is not { HasMotion: true } program || ActualWidth < 1 || ActualHeight < 1)
+        {
+            _pathFrame = null;
+            PublishedRenderVersion = version;
+            PublishedViewVersion = viewVersion;
+            _renderAwaiting = false;
+            _renderTask = Task.CompletedTask;
+            return;
+        }
+        _renderWorker ??= new ToolpathRenderWorker();
+        var request = new ToolpathRenderWorker.Request(program, new Vector3D(_center.X, _center.Y, _center.Z),
+            _cameraRight, _cameraUp, _scale, _pan.X, _pan.Y, ActualWidth, ActualHeight, _interactiveRender,
+            _programRenderCancellation.Token, _viewRenderCancellation.Token);
+        _renderError = null;
+        _renderAwaiting = true;
+        _renderRequestInteractive = request.Interactive;
+        _renderTask = RenderAndPublishAsync(_renderWorker, request, version, viewVersion);
+    }
+
+    private async Task RenderAndPublishAsync(ToolpathRenderWorker worker, ToolpathRenderWorker.Request request, long version, long viewVersion)
+    {
+        try
+        {
+            var frame = await worker.RenderAsync(request).ConfigureAwait(false);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                bool mayPresentInteractiveFrame = request.Interactive && _interactiveRender;
+                if (_renderSuspended || _geometryDirty && !mayPresentInteractiveFrame || request.Cancellation.IsCancellationRequested
+                    || request.ProgramCancellation.IsCancellationRequested || version != RequestedRenderVersion || version <= PublishedRenderVersion
+                    || !ReferenceEquals(request.Program, _program)) return;
+                _pathFrame = frame;
+                PublishedRenderVersion = version;
+                PublishedViewVersion = viewVersion;
+                _renderAwaiting = false;
+                InvalidateVisual();
+                if (_geometryDirty && _interactiveRender)
+                {
+                    UpdateScale();
+                    RequestPathRender();
+                }
+            }, DispatcherPriority.Background);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (version != RequestedRenderVersion || _renderSuspended || request.Cancellation.IsCancellationRequested
+                    || request.ProgramCancellation.IsCancellationRequested || !ReferenceEquals(request.Program, _program)) return;
+                _pathFrame = null;
+                _renderError = "Preview rendering failed: " + error.Message;
+                _renderAwaiting = false;
+                InvalidateVisual();
+            }, DispatcherPriority.Background);
+        }
     }
 
     private void UpdateScale()
@@ -326,7 +450,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _cubeHover = null;
         }
         if (_panning) _pan += delta;
-        else OrbitCamera(delta.X * 0.009, delta.Y * 0.009);
+        else OrbitInteractive(delta.X * 0.009, delta.Y * 0.009);
+        if (_panning) MarkInteractiveRender();
         InvalidateGeometry();
         e.Handled = true;
     }
@@ -347,6 +472,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _cubeDragging = false;
         UpdateViewCubeHover(e.GetPosition(this));
         Cursor = Cursors.Hand;
+        if (_interactiveRender) EndInteractiveRender();
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
@@ -375,6 +501,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
+        MarkInteractiveRender();
         _zoom = Math.Clamp(_zoom * Math.Pow(1.15, e.Delta / 120d), 0.12, 25);
         InvalidateGeometry();
         e.Handled = true;
@@ -382,8 +509,33 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     private void InvalidateGeometry()
     {
+        if (!_interactiveRender || !_renderAwaiting || !_renderRequestInteractive)
+            _viewRenderCancellation?.Cancel();
+        DesiredViewVersion++;
         _geometryDirty = true;
         InvalidateVisual();
+    }
+
+    private void MarkInteractiveRender()
+    {
+        _interactiveRender = true;
+        _detailTimer.Stop();
+        _detailTimer.Start();
+    }
+
+    /// <summary>The same interaction path used by pointer orbiting and the performance harness.</summary>
+    internal void OrbitInteractive(double horizontalRadians, double verticalRadians)
+    {
+        MarkInteractiveRender();
+        OrbitCamera(horizontalRadians, verticalRadians);
+    }
+
+    internal void EndInteractiveRender()
+    {
+        _detailTimer.Stop();
+        if (!_interactiveRender) return;
+        _interactiveRender = false;
+        InvalidateGeometry();
     }
 
     private static double NiceStep(double value)
