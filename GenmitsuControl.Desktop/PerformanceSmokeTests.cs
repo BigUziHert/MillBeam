@@ -217,12 +217,29 @@ public partial class MainWindow
 
             var camera = new List<double>();
             var cameraUi = new List<double>();
+            var closeViews = new List<object>();
             foreach (var view in new[] { "TOP", "FRONT", "ISO", "RIGHT", "TOP", "ISO" })
             {
                 watch.Restart(); viewer.SetView(view); Capture(); cameraUi.Add(watch.Elapsed.TotalMilliseconds);
                 await viewer.WaitForRenderAsync(); Capture(); camera.Add(watch.Elapsed.TotalMilliseconds);
                 ValidateDisplayedScene();
                 await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            }
+
+            if (expectedMoves is null)
+            {
+                viewer.SetView("ISO");
+                var normalZoomDirection = viewer.CameraDirection;
+                viewer.OrbitPointer(4, 2);
+                double normalZoomAngle = Vector3D.AngleBetween(normalZoomDirection, viewer.CameraDirection);
+                viewer.SetView("ISO"); viewer.ZoomInteractive(25);
+                var closeZoomDirection = viewer.CameraDirection;
+                viewer.OrbitPointer(4, 2);
+                double closeZoomAngle = Vector3D.AngleBetween(closeZoomDirection, viewer.CameraDirection);
+                Check(closeZoomAngle > 0 && closeZoomAngle < normalZoomAngle / 2,
+                    name + ": the same small pointer motion is slower and more controllable at maximum zoom");
+                await ValidateCloseOrbit("ISO", 24, .7);
+                await ValidateCloseOrbit("TOP", 24, -.7);
             }
 
             // These pans put the complete project far outside the viewport. An
@@ -247,13 +264,14 @@ public partial class MainWindow
             foreach (double elevation in new[] { 1e-8, .149, .151, -.149, -.151 })
             {
                 viewer.SetView("FRONT");
+                viewer.ZoomInteractive(25);
                 viewer.OrbitInteractive(.7, elevation);
                 viewer.EndInteractiveRender(); Capture();
                 await viewer.WaitForRenderAsync(); Capture();
                 ValidateDisplayedScene();
                 ValidateCameraBasis();
             }
-            Check(true, name + ": shallow views on both sides of the grid-plane switch remain finite, bounded and fully covered");
+            Check(true, name + ": maximum-zoom shallow views on both sides of the grid-plane switch remain finite, bounded and fully covered");
             viewer.SetView("FRONT"); Capture();
             viewer.SetView("TOP"); Capture();
             await viewer.WaitForRenderAsync();
@@ -269,6 +287,7 @@ public partial class MainWindow
                 initialMs, playbackMs = playback, cameraMs = camera, cameraUiMs = cameraUi,
                 framesPublishedDuringContinuousOrbit = dragFrames.Count,
                 framesPublishedDuringContinuousPanZoom = panZoomFrames.Count,
+                closeViews,
                 synchronizedSceneSamples = sceneSamples, synchronizedPendingSceneSamples = pendingSceneSamples,
                 maximumUiGapMs = maximumUiGap, inputTicks = beats, viewer.RenderedSegmentCount,
                 viewer.RenderMilliseconds, retainedManagedBytes = GC.GetTotalMemory(false) });
@@ -279,6 +298,81 @@ public partial class MainWindow
             await viewer.WaitForRenderAsync();
             Check(!viewer.RenderPending && viewer.RenderedSegmentCount == 0,
                 name + ": clearing the file cancels rendering and discards the old path image");
+
+            async Task ValidateCloseOrbit(string view, int halfSteps, double verticalPixels)
+            {
+                viewer.SetView(view); viewer.ZoomInteractive(25);
+                if (view == "ISO") viewer.PanInteractive(viewer.ActualWidth * .18, -viewer.ActualHeight * .13);
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                if (view == "ISO")
+                {
+                    var pannedCamera = viewer.GetDisplayedCamera();
+                    viewer.OrbitPointer(0, 0);
+                    viewer.EndInteractiveRender(); Capture();
+                    await viewer.WaitForRenderAsync(); Capture();
+                    ValidateDisplayedScene();
+                    Check(new[] { program.Min, program.Max, new AxisPosition(0, 0, 0) }.All(position =>
+                        (viewer.ProjectDisplayedPoint(position) - pannedCamera.Project(position)).Length < 1e-5),
+                        name + ": starting orbit after an off-center pan preserves the visible project position");
+                }
+                var originalCamera = viewer.GetDisplayedCamera();
+                var originalDirection = viewer.CameraDirection;
+                var originalUp = viewer.CameraUp;
+                long initialVersion = viewer.PublishedRenderVersion;
+                var interactiveFrames = new HashSet<long>();
+                double largestPixelError = 0, largestPointerStepDegrees = 0;
+                int pendingBefore = pendingSceneSamples;
+                for (int i = 0; i < halfSteps * 2; i++)
+                {
+                    int direction = i < halfSteps ? 1 : -1;
+                    var previousDirection = viewer.CameraDirection;
+                    viewer.OrbitPointer(1.25 * direction, verticalPixels * direction);
+                    largestPointerStepDegrees = Math.Max(largestPointerStepDegrees,
+                        Vector3D.AngleBetween(previousDirection, viewer.CameraDirection));
+                    ValidateCameraBasis();
+                    if (i % 8 == 0) { Capture(); ValidateDisplayedScene(); }
+                    await Task.Delay(16);
+                    if (viewer.PublishedRenderVersion > initialVersion && viewer.RenderIsInteractive)
+                    {
+                        interactiveFrames.Add(viewer.PublishedRenderVersion);
+                        largestPixelError = Math.Max(largestPixelError, viewer.RenderPixelError);
+                        Require(double.IsFinite(viewer.RenderPixelError) && viewer.RenderPixelError <= 2 + 1e-9,
+                            "maximum-zoom interactive geometry stays within its two-pixel error budget");
+                    }
+                    if (i == halfSteps - 1) SaveCloseScreenshot(view.ToLowerInvariant() + "-drag");
+                }
+                Check(interactiveFrames.Count > 0 && pendingSceneSamples > pendingBefore,
+                    name + ": close " + view + " small pointer drags and reversals publish synchronized frames before release");
+                Check((viewer.CameraDirection - originalDirection).Length < 1e-9
+                    && (viewer.CameraUp - originalUp).Length < 1e-9
+                    && Math.Abs(viewer.ZoomFactor - 25) < 1e-9,
+                    name + ": close " + view + " pointer reversals restore the camera without roll or zoom drift");
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                var finalCamera = viewer.GetDisplayedCamera();
+                Check(!viewer.RenderPending && viewer.PublishedViewVersion == viewer.DesiredViewVersion
+                    && !viewer.RenderIsInteractive && finalCamera.Center == originalCamera.Center
+                    && finalCamera.PanX == originalCamera.PanX && finalCamera.PanY == originalCamera.PanY
+                    && finalCamera.Scale == originalCamera.Scale && double.IsFinite(viewer.RenderPixelError)
+                    && viewer.RenderPixelError <= .85 + 1e-9,
+                    name + ": close " + view + " release refines the returned view without changing focus or scale");
+                SaveCloseScreenshot(view.ToLowerInvariant() + "-released");
+                closeViews.Add(new { view, zoom = viewer.ZoomFactor, framesDuringDrag = interactiveFrames.Count,
+                    largestPointerStepDegrees, largestInteractivePixelError = largestPixelError,
+                    finalPixelError = viewer.RenderPixelError, finalSegments = viewer.RenderedSegmentCount });
+            }
+
+            void SaveCloseScreenshot(string suffix)
+            {
+                var image = Capture();
+                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image));
+                using var output = File.Create(Path.Combine(folder,
+                    Path.GetFileNameWithoutExtension(name) + "-close-" + suffix + ".png"));
+                encoder.Save(output);
+            }
 
             void ValidateCameraBasis()
             {

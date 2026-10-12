@@ -43,9 +43,22 @@ public sealed partial class ToolpathViewer
 
     internal void ZoomInteractive(double factor)
     {
+        RecenterOnViewport();
         MarkInteractiveRender();
         _zoom = Math.Clamp(_zoom * factor, 0.12, 25);
         InvalidateGeometry();
+    }
+
+    private void RecenterOnViewport()
+    {
+        if (_pan.LengthSquared == 0) return;
+        // Convert the screen translation into a world-space focus at the existing
+        // focus depth. The projection does not change, but the area just panned
+        // into the viewport center becomes the next orbit/zoom pivot.
+        UpdateScale();
+        var offset = (-_cameraRight * _pan.X + _cameraUp * _pan.Y) / _scale;
+        _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
+        _pan = default;
     }
 
     private void DrawGrid(DrawingContext dc, ToolpathCamera camera)

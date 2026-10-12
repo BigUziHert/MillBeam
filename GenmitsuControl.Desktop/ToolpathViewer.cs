@@ -76,6 +76,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
     internal int RenderedSegmentCount => _pathFrame?.Segments ?? 0;
     internal double RenderMilliseconds => _pathFrame?.Milliseconds ?? 0;
     internal double RenderPixelError => _pathFrame?.PixelError ?? 0;
+    internal bool RenderIsInteractive => _pathFrame?.Interactive ?? false;
+    internal double ZoomFactor => _zoom;
 
     public ToolpathViewer()
     {
@@ -428,7 +430,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _cubeHover = null;
         }
         if (_panning) PanInteractive(delta.X, delta.Y);
-        else OrbitInteractive(delta.X * 0.009, delta.Y * 0.009);
+        else OrbitPointer(delta.X, delta.Y);
         e.Handled = true;
     }
 
@@ -497,7 +499,14 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _detailTimer.Start();
     }
 
-    /// <summary>The same interaction path used by pointer orbiting and the performance harness.</summary>
+    /// <summary>Keep close inspection controllable without changing discrete cube/keyboard rotations.</summary>
+    internal void OrbitPointer(double horizontalPixels, double verticalPixels)
+    {
+        double radiansPerPixel = 0.0045 / Math.Sqrt(Math.Max(1, _zoom));
+        OrbitInteractive(horizontalPixels * radiansPerPixel, verticalPixels * radiansPerPixel);
+    }
+
+    /// <summary>Shared camera/render scheduling for pointer input and the performance harness.</summary>
     internal void OrbitInteractive(double horizontalRadians, double verticalRadians)
     {
         MarkInteractiveRender();

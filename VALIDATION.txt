@@ -1,3 +1,50 @@
+G-code workspace revision 8 - controlled close-up orbit (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v8/MillBeam.exe
+
+Pointer orbit sensitivity is halved at normal zoom, then divided by the
+square root of zoom above 1x. At the 25x limit it is one tenth of revision 7.
+Keyboard/cube rotation increments are unchanged. Before orbit, zoom, roll,
+or adjacent-view rotation, screen pan is folded into the world-space focus
+at its existing depth. This preserves the current projection and makes the
+viewport center the inspection pivot. Fit restores the whole-job center.
+
+Interactive model-cache error is limited to 0.5 logical pixels; settled
+cache error remains limited to 0.2 pixels. A bounded finer cache is built
+when useful, with original-source fallback when its vertex budget is exceeded.
+Combined geometry-error budgets are 2 pixels while dragging and 0.85 after
+release. Bitmap projection accounts for actual rounded raster dimensions.
+Conservative 512-segment source bounds skip wholly hidden blocks, retaining
+crossing segments, stroke breaks, and cutting/travel identity. Rapid dash
+phase can restart after skipped blocks; original job data is unchanged.
+
+Release publish succeeded without warnings/errors. The exact package passed
+all simulator suites: 274 controller UI, 1943 job UI, 31 shutdown, and 51
+update-window checks. It also passed 94 performance checks on Finishing.nc
+(1,522,156 segments) and a generated
+two-million-move, 11.99-hour job. Sixteen renderer and 23 camera checks cover
+projection accuracy, clipping, upright orbit, close-focus rebasing, repeated
+inputs before rendering, reversal, and Fit. Close ISO/TOP tests use 25x zoom
+and actual pixel-input sensitivity. All 66 Finishing scene samples agreed
+with the displayed path camera, including 34 while rendering was pending.
+
+In the same 48-input close-orbit scenario, Finishing published 40 ISO frames
+instead of 15 before block culling; Top increased from 31 to 48. An isolated
+worker comparison measured 25x interactive frames at 26-35 ms instead of
+97-105 ms, and settled rendering at 31 ms instead of 113 ms. Local timing
+observations are not guaranteed frame rates. Finishing read/parse was 704 ms,
+initial view another 721 ms; playback redraw/capture was 26-31 ms.
+
+Evidence: ui-test-results/gcode-v8/performance, before-culling, and smoke;
+ui-test-results/close-worker-probe. Close ISO/TOP drag/release screenshots
+were inspected. Native mouse testing imported Finishing.nc, zoomed to the
+limit, and exercised small drags, exact reversals and larger diagonal drags.
+The final packaged build was rechecked at maximum zoom and is left open,
+disconnected, with Finishing.nc loaded.
+No physical serial port or CNC was used. User files were not modified.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 7 - upright orbit and synchronized grid (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v7/MillBeam.exe

@@ -134,6 +134,7 @@ public sealed partial class ToolpathViewer
     private void OrbitCamera(double horizontal, double vertical)
     {
         if (!double.IsFinite(horizontal) || !double.IsFinite(vertical)) return;
+        RecenterOnViewport();
         // Heading always rotates around world Z. Elevation stops at the poles,
         // while its heading remains defined even when the eye is exactly above
         // or below the project. Dragging back therefore cannot flip the view.
@@ -144,12 +145,14 @@ public sealed partial class ToolpathViewer
 
     private void RollCamera(double angle)
     {
+        RecenterOnViewport();
         _orbitRoll = WrapAngle(_orbitRoll + angle);
         ApplyOrbitOrientation();
     }
 
     private void SelectAdjacentView(Vector3D axis, double angle)
     {
+        RecenterOnViewport();
         // Cube arrows select a neighboring face using the displayed screen
         // axes, including at Top/Bottom. They are discrete view selections,
         // rather than constrained drag steps that could stop at the pole.

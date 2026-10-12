@@ -28,8 +28,15 @@ internal sealed class ToolpathRenderWorker : IDisposable
     private GCodeProgram? _cachedProgram;
     private PreviewVertex[]? _interactionPath;
     private double _interactionError;
+    private PreviewVertex[]? _fineInteractionPath;
+    private double _fineInteractionError;
+    private double _failedFineTolerance;
+    private SourceBlock[]? _sourceBlocks;
+    private const double InteractiveCachePixelError = 0.5;
+    private const double DetailedCachePixelError = 0.2;
 
     private readonly record struct PreviewVertex(Vector3D Position, bool Rapid, bool StartsStroke);
+    private readonly record struct SourceBlock(int First, int Count, Vector3D Min, Vector3D Max);
     private sealed class CacheBudgetException : Exception { }
 
     internal ToolpathRenderWorker()
@@ -74,6 +81,8 @@ internal sealed class ToolpathRenderWorker : IDisposable
                     work.Request.ProgramCancellation.ThrowIfCancellationRequested();
                     EnsureInteractionPath(work.Request.Program, work.Request.ProgramCancellation);
                     work.Request.Cancellation.ThrowIfCancellationRequested();
+                    EnsureFineInteractionPath(work.Request);
+                    work.Request.Cancellation.ThrowIfCancellationRequested();
                     work.Completion.TrySetResult(Render(work.Request));
                 }
                 catch (OperationCanceledException) { work.Completion.TrySetCanceled(); }
@@ -89,8 +98,13 @@ internal sealed class ToolpathRenderWorker : IDisposable
         _cachedProgram = null;
         _interactionPath = null;
         _interactionError = 0;
+        _fineInteractionPath = null;
+        _fineInteractionError = 0;
+        _failedFineTolerance = 0;
+        _sourceBlocks = null;
         if (program.Segments.Count >= 30_000)
         {
+            _sourceBlocks = BuildSourceBlocks(program.Segments, token);
             var extent = Position(program.Max) - Position(program.Min);
             var tolerance = Math.Max(0.000001, extent.Length / 5_000);
             for (int pass = 0; pass < 5; pass++, tolerance *= 2)
@@ -98,23 +112,7 @@ internal sealed class ToolpathRenderWorker : IDisposable
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var points = new List<PreviewVertex>(Math.Min(80_000, program.Segments.Count));
-                    bool rapid = false, startsStroke = true;
-                    var reducer = new PolylineReducer(tolerance, token, position =>
-                    {
-                        if (points.Count == 80_000) throw new CacheBudgetException();
-                        points.Add(new PreviewVertex(position, rapid, startsStroke));
-                        startsStroke = false;
-                    });
-                    WalkSource(program, token, (start, isRapid) =>
-                    {
-                        reducer.Finish();
-                        rapid = isRapid;
-                        startsStroke = true;
-                        reducer.Start(start);
-                    }, reducer.Add);
-                    reducer.Finish();
-                    _interactionPath = points.ToArray();
+                    _interactionPath = BuildInteractionPath(program, tolerance, 80_000, token);
                     _interactionError = tolerance;
                     break;
                 }
@@ -122,6 +120,61 @@ internal sealed class ToolpathRenderWorker : IDisposable
             }
         }
         _cachedProgram = program;
+    }
+
+    private void EnsureFineInteractionPath(Request request)
+    {
+        if (!request.Interactive || request.Program.Segments.Count < 30_000
+            || _interactionPath is not null && CacheFitsProjection(_interactionError, request.Scale, true)
+            || _fineInteractionPath is not null && CacheFitsProjection(_fineInteractionError, request.Scale, true)) return;
+        // Build on this worker once, then reuse in every orientation. Half the current budget leaves
+        // room for further zooming without rebuilding on every wheel tick. Geometry is never relaxed
+        // to fit the memory budget: an over-budget cache falls back to the full source path instead.
+        double tolerance = InteractiveCachePixelError / request.Scale / 2;
+        if (!double.IsFinite(tolerance) || tolerance <= 0 || tolerance <= _failedFineTolerance) return;
+        try
+        {
+            _fineInteractionPath = BuildInteractionPath(request.Program, tolerance, 320_000, request.ProgramCancellation);
+            _fineInteractionError = tolerance;
+        }
+        catch (CacheBudgetException)
+        {
+            // A denser cache cannot remedy an exceeded vertex budget. Do not repeat this expensive
+            // attempt during every drag frame; a coarser future request may still be worth trying.
+            _failedFineTolerance = Math.Max(_failedFineTolerance, tolerance);
+        }
+    }
+
+    private static PreviewVertex[] BuildInteractionPath(GCodeProgram program, double tolerance, int maximumVertices, CancellationToken token)
+    {
+        var points = new List<PreviewVertex>(Math.Min(maximumVertices, program.Segments.Count));
+        bool rapid = false, startsStroke = true;
+        var reducer = new PolylineReducer(tolerance, token, position =>
+        {
+            if (points.Count == maximumVertices) throw new CacheBudgetException();
+            points.Add(new PreviewVertex(position, rapid, startsStroke));
+            startsStroke = false;
+        });
+        WalkSource(program, token, (start, isRapid) =>
+        {
+            reducer.Finish();
+            rapid = isRapid;
+            startsStroke = true;
+            reducer.Start(start);
+        }, reducer.Add);
+        reducer.Finish();
+        return points.ToArray();
+    }
+
+    private static bool CacheFitsProjection(double worldError, double scale, bool interactive) =>
+        double.IsFinite(worldError) && worldError >= 0 && double.IsFinite(scale) && scale > 0
+        && worldError * scale <= (interactive ? InteractiveCachePixelError : DetailedCachePixelError);
+
+    private static Vector3D ProjectToRaster(Vector3D position, Request request, double pixelScaleX, double pixelScaleY)
+    {
+        var relative = position - request.Center;
+        return new Vector3D((request.Width / 2 + request.PanX + Vector3D.DotProduct(relative, request.Right) * request.Scale) * pixelScaleX,
+            (request.Height / 2 + request.PanY - Vector3D.DotProduct(relative, request.Up) * request.Scale) * pixelScaleY, 0);
     }
 
     private Frame Render(Request request)
@@ -134,10 +187,24 @@ internal sealed class ToolpathRenderWorker : IDisposable
             Math.Sqrt(2_000_000 / (request.Width * request.Height))));
         int width = Math.Max(1, (int)Math.Ceiling(request.Width * pixelScale));
         int height = Math.Max(1, (int)Math.Ceiling(request.Height * pixelScale));
+        // Rounded bitmap dimensions must map back to the exact requested logical rectangle. Using
+        // the unrounded scale in both axes makes the stretched image drift from grid/tool markers.
+        double pixelScaleX = width / request.Width, pixelScaleY = height / request.Height;
+        pixelScale = Math.Min(pixelScaleX, pixelScaleY);
         var raster = new PathRaster(width, height, pixelScale, token);
         var screenTolerance = request.Interactive ? 1.5 : 0.65;
-        var cacheError = _interactionError * request.Scale;
-        bool useCache = _interactionPath is not null && (request.Interactive || cacheError <= 0.2);
+        PreviewVertex[]? cachedPath = null;
+        double cacheError = 0;
+        if (_interactionPath is not null && CacheFitsProjection(_interactionError, request.Scale, request.Interactive))
+        {
+            cachedPath = _interactionPath;
+            cacheError = _interactionError * request.Scale;
+        }
+        else if (_fineInteractionPath is not null && CacheFitsProjection(_fineInteractionError, request.Scale, request.Interactive))
+        {
+            cachedPath = _fineInteractionPath;
+            cacheError = _fineInteractionError * request.Scale;
+        }
         bool rapid = false, hasPrevious = false;
         Vector3D previous = default;
         double dashDistance = 0;
@@ -147,12 +214,7 @@ internal sealed class ToolpathRenderWorker : IDisposable
             previous = point;
             hasPrevious = true;
         });
-        Vector3D Project(Vector3D position)
-        {
-            var relative = position - request.Center;
-            return new Vector3D((request.Width / 2 + request.PanX + Vector3D.DotProduct(relative, request.Right) * request.Scale) * pixelScale,
-                (request.Height / 2 + request.PanY - Vector3D.DotProduct(relative, request.Up) * request.Scale) * pixelScale, 0);
-        }
+        Vector3D Project(Vector3D position) => ProjectToRaster(position, request, pixelScaleX, pixelScaleY);
         void Start(Vector3D point, bool isRapid)
         {
             reducer.Finish();
@@ -161,26 +223,100 @@ internal sealed class ToolpathRenderWorker : IDisposable
             hasPrevious = false;
             reducer.Start(Project(point));
         }
-        if (useCache)
+        if (cachedPath is not null)
         {
             int count = 0;
-            foreach (var vertex in _interactionPath!)
+            foreach (var vertex in cachedPath)
             {
                 if ((count++ & 1023) == 0) token.ThrowIfCancellationRequested();
                 if (vertex.StartsStroke) Start(vertex.Position, vertex.Rapid);
                 else reducer.Add(Project(vertex.Position));
             }
         }
+        else if (_sourceBlocks is { } blocks)
+        {
+            // Cull whole source blocks only when all eight projected bounds corners are outside one
+            // viewport side. Include reducer deviation and raster bleed so edge crossings survive.
+            double margin = screenTolerance + 2 / pixelScale;
+            WalkVisibleBlocks(request.Program.Segments, blocks, block => IntersectsViewport(block, request, margin),
+                token, Start, point => reducer.Add(Project(point)));
+        }
         else WalkSource(request.Program, token, Start, point => reducer.Add(Project(point)));
         reducer.Finish();
         token.ThrowIfCancellationRequested();
         var cuts = raster.Bitmap(false);
         var rapids = raster.Bitmap(true);
-        return new Frame(cuts, rapids, raster.SegmentCount, screenTolerance + (useCache ? cacheError : 0),
+        return new Frame(cuts, rapids, raster.SegmentCount, screenTolerance + cacheError,
             watch.Elapsed.TotalMilliseconds, request.Interactive);
     }
 
     private static Vector3D Position(AxisPosition point) => new(point.X, point.Y, point.Z);
+
+    private static SourceBlock[] BuildSourceBlocks(IReadOnlyList<ToolpathSegment> segments, CancellationToken token, int blockSize = 512)
+    {
+        var blocks = new SourceBlock[(segments.Count + blockSize - 1) / blockSize];
+        for (int blockIndex = 0; blockIndex < blocks.Length; blockIndex++)
+        {
+            token.ThrowIfCancellationRequested();
+            int first = blockIndex * blockSize, count = Math.Min(blockSize, segments.Count - first);
+            var minimum = Position(segments[first].Start);
+            var maximum = minimum;
+            for (int index = first; index < first + count; index++)
+            {
+                var segment = segments[index];
+                Include(segment.Start); Include(segment.End);
+            }
+            blocks[blockIndex] = new SourceBlock(first, count, minimum, maximum);
+            void Include(AxisPosition point)
+            {
+                minimum.X = Math.Min(minimum.X, point.X); minimum.Y = Math.Min(minimum.Y, point.Y); minimum.Z = Math.Min(minimum.Z, point.Z);
+                maximum.X = Math.Max(maximum.X, point.X); maximum.Y = Math.Max(maximum.Y, point.Y); maximum.Z = Math.Max(maximum.Z, point.Z);
+            }
+        }
+        return blocks;
+    }
+
+    private static bool IntersectsViewport(SourceBlock block, Request request, double margin)
+    {
+        double minX = double.PositiveInfinity, minY = minX, maxX = double.NegativeInfinity, maxY = maxX;
+        for (int corner = 0; corner < 8; corner++)
+        {
+            var point = new Vector3D((corner & 1) == 0 ? block.Min.X : block.Max.X,
+                (corner & 2) == 0 ? block.Min.Y : block.Max.Y, (corner & 4) == 0 ? block.Min.Z : block.Max.Z);
+            var projected = ProjectToRaster(point, request, 1, 1);
+            minX = Math.Min(minX, projected.X); minY = Math.Min(minY, projected.Y);
+            maxX = Math.Max(maxX, projected.X); maxY = Math.Max(maxY, projected.Y);
+        }
+        return minX <= request.Width + margin && maxX >= -margin && minY <= request.Height + margin && maxY >= -margin;
+    }
+
+    private static void WalkVisibleBlocks(IReadOnlyList<ToolpathSegment> segments, IReadOnlyList<SourceBlock> blocks,
+        Func<SourceBlock, bool> visible, CancellationToken token, Action<Vector3D, bool> start, Action<Vector3D> add)
+    {
+        Vector3D previous = default;
+        bool hadPrevious = false, wasRapid = false;
+        foreach (var block in blocks)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!visible(block))
+            {
+                // Restart when the source re-enters view. Never join across hidden or disconnected
+                // geometry. Rapid dash phase restarts here, but every visible stroke remains intact.
+                hadPrevious = false;
+                continue;
+            }
+            for (int index = block.First; index < block.First + block.Count; index++)
+            {
+                var segment = segments[index];
+                var first = Position(segment.Start);
+                if (!hadPrevious || wasRapid != segment.Rapid || first != previous) start(first, segment.Rapid);
+                previous = Position(segment.End);
+                add(previous);
+                hadPrevious = true;
+                wasRapid = segment.Rapid;
+            }
+        }
+    }
 
     private static void WalkSource(GCodeProgram program, CancellationToken token,
         Action<Vector3D, bool> start, Action<Vector3D> add) => WalkSegments(program.Segments, token, start, add);
@@ -238,6 +374,39 @@ internal sealed class ToolpathRenderWorker : IDisposable
         }
         Check(largestError <= tolerance + 1e-9, "every original point remains within the advertised geometric tolerance");
 
+        Check(CacheFitsProjection(0.1, 5, true) && !CacheFitsProjection(0.1, 5.001, true),
+            "interactive model caches are accepted only within their half-pixel projected error budget");
+        Check(!CacheFitsProjection(0.1, 5 * 25, true) && CacheFitsProjection(0.004, 5 * 25, true),
+            "25x close zoom rejects a coarse cache and accepts only a sufficiently refined model path");
+        Check(CacheFitsProjection(0.004, 50, false) && !CacheFitsProjection(0.004, 50.01, false),
+            "settled model caches retain the stricter one-fifth-pixel error budget");
+        Check(!CacheFitsProjection(double.NaN, 10, true) && !CacheFitsProjection(0.01, double.PositiveInfinity, true),
+            "nonfinite cache bounds can never be advertised as a precise projection");
+
+        // Build model points from known camera-space offsets, then map raster coordinates back through
+        // the actual bitmap rectangle. Noninteger viewport sizes catch ceil-rounding scale distortions.
+        var right = new Vector3D(1, 1, 0); right.Normalize();
+        var up = new Vector3D(-1, 1, 2); up.Normalize();
+        var depth = Vector3D.CrossProduct(right, up);
+        var projectionProgram = GCodeParser.Parse("G21G90\nG0X1", "projection-check.nc");
+        const double logicalWidth = 1000.25, logicalHeight = 700.5, nominalPixelScale = 640 / logicalWidth;
+        int roundedWidth = (int)Math.Ceiling(logicalWidth * nominalPixelScale);
+        int roundedHeight = (int)Math.Ceiling(logicalHeight * nominalPixelScale);
+        var projectionRequest = new Request(projectionProgram, new Vector3D(10, -20, 3), right, up,
+            37.5, 23.75, -17.25, logicalWidth, logicalHeight, true, CancellationToken.None, CancellationToken.None);
+        double roundTripError = 0;
+        foreach (var offset in new[] { (X: 0d, Y: 0d), (X: -499d, Y: 349d), (X: 499d, Y: -349d), (X: 17.25, Y: -88.75) })
+        {
+            var point = projectionRequest.Center + right * (offset.X / projectionRequest.Scale)
+                - up * (offset.Y / projectionRequest.Scale) + depth * 7;
+            var pixel = ProjectToRaster(point, projectionRequest, roundedWidth / logicalWidth, roundedHeight / logicalHeight);
+            double expectedX = logicalWidth / 2 + projectionRequest.PanX + offset.X;
+            double expectedY = logicalHeight / 2 + projectionRequest.PanY + offset.Y;
+            roundTripError = Math.Max(roundTripError, Math.Abs(pixel.X * logicalWidth / roundedWidth - expectedX));
+            roundTripError = Math.Max(roundTripError, Math.Abs(pixel.Y * logicalHeight / roundedHeight - expectedY));
+        }
+        Check(roundTripError < 1e-9, "rounded interactive bitmap dimensions preserve the exact logical grid/marker projection at close zoom");
+
         var strokes = new List<(Vector3D Start, Vector3D End, bool Rapid)>();
         Vector3D strokeStart = default, strokeEnd = default;
         bool strokeRapid = false, hasStroke = false;
@@ -258,6 +427,43 @@ internal sealed class ToolpathRenderWorker : IDisposable
         Check(strokes.Count == 4 && strokes[0].End == new Vector3D(20, 0, 0)
             && strokes[1].Rapid && !strokes[2].Rapid, "rapid/cut transitions remain separate with exact run endpoints");
         Check(strokes[3].Start == new Vector3D(100, 100, 0), "disconnected source paths never acquire a bridging line");
+
+        var cullingRequest = new Request(projectionProgram, default, new Vector3D(1, 0, 0), new Vector3D(0, 1, 0),
+            1, 0, 0, 20, 20, true, CancellationToken.None, CancellationToken.None);
+        var cullingSegments = new[]
+        {
+            new ToolpathSegment(new AxisPosition(-100_000, 0, 0), new AxisPosition(100_000, 0, 0), false, 1),
+            new ToolpathSegment(new AxisPosition(100_000, 0, 0), new AxisPosition(110_000, 0, 0), false, 2),
+            new ToolpathSegment(new AxisPosition(110_000, 10, 0), new AxisPosition(10, 0, 0), true, 3),
+            new ToolpathSegment(new AxisPosition(100_000, -10_000, 0), new AxisPosition(110_000, -10_000, 0), false, 4),
+            new ToolpathSegment(new AxisPosition(-2, 2, 0), new AxisPosition(2, 2, 0), false, 5),
+            new ToolpathSegment(new AxisPosition(2, 2, 0), new AxisPosition(2, 4, 0), true, 6)
+        };
+        var cullingBlocks = BuildSourceBlocks(cullingSegments, CancellationToken.None, blockSize: 1);
+        strokes.Clear(); hasStroke = false;
+        WalkVisibleBlocks(cullingSegments, cullingBlocks, block => IntersectsViewport(block, cullingRequest, 0),
+            CancellationToken.None, (start, rapid) =>
+            {
+                if (hasStroke) strokes.Add((strokeStart, strokeEnd, strokeRapid));
+                strokeStart = start; strokeRapid = rapid; hasStroke = true;
+            }, point => strokeEnd = point);
+        if (hasStroke) strokes.Add((strokeStart, strokeEnd, strokeRapid));
+        Check(strokes.Count == 4 && strokes[0] == (new Vector3D(-100_000, 0, 0), new Vector3D(100_000, 0, 0), false),
+            "source block culling retains viewport crossings even when both endpoints lie far outside");
+        Check(strokes[1] == (new Vector3D(110_000, 10, 0), new Vector3D(10, 0, 0), true)
+            && strokes[2] == (new Vector3D(-2, 2, 0), new Vector3D(2, 2, 0), false)
+            && strokes[3] == (new Vector3D(2, 2, 0), new Vector3D(2, 4, 0), true),
+            "skipped source blocks preserve rapid transitions and never bridge disconnected visible strokes");
+        var nearEdge = new SourceBlock(0, 1, new Vector3D(-2, 10.8, 0), new Vector3D(2, 10.8, 0));
+        Check(!IntersectsViewport(nearEdge, cullingRequest, 0) && IntersectsViewport(nearEdge, cullingRequest, 2),
+            "source block culling includes reducer and antialias bleed around every viewport edge");
+        var obliqueRight = new Vector3D(1, -1, 0); obliqueRight.Normalize();
+        var obliqueRequest = cullingRequest with { Right = obliqueRight, Up = new Vector3D(0, 0, 1) };
+        var obliqueBlock = new SourceBlock(0, 1, new Vector3D(20, -10, -1), new Vector3D(40, 10, 1));
+        Check(ProjectToRaster(obliqueBlock.Min, obliqueRequest, 1, 1).X > 20
+            && ProjectToRaster(obliqueBlock.Max, obliqueRequest, 1, 1).X > 20
+            && IntersectsViewport(obliqueBlock, obliqueRequest, 0),
+            "oblique source block projection considers all eight corners rather than only its minimum and maximum");
 
         var raster = new PathRaster(20, 20, 1, CancellationToken.None);
         double phase = 0;
