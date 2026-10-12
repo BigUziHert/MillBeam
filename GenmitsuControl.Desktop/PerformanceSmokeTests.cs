@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
 using System.Windows.Threading;
 using GenmitsuControl.Core;
 
@@ -86,6 +87,7 @@ public partial class MainWindow
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         try
         {
+            foreach (var check in viewer.ValidateCameraOrbit()) Check(true, check);
             foreach (var file in files)
                 await Measure(Path.GetFileName(file), () => File.ReadAllTextAsync(file), null);
             const int moves = 2_000_000;
@@ -128,6 +130,8 @@ public partial class MainWindow
             await viewer.WaitForRenderAsync();
             Capture();
             double initialMs = watch.Elapsed.TotalMilliseconds;
+            int sceneSamples = 0, pendingSceneSamples = 0;
+            ValidateDisplayedScene();
             long pathVersion = viewer.RequestedRenderVersion;
             var playback = new List<double>();
             for (int i = 0; i < 12; i++)
@@ -153,25 +157,103 @@ public partial class MainWindow
             for (int i = 0; i < 120; i++)
             {
                 viewer.OrbitInteractive(.012, .003);
+                ValidateCameraBasis();
+                if (i % 10 == 0) { Capture(); ValidateDisplayedScene(); }
                 await Task.Delay(16);
                 if (viewer.PublishedRenderVersion > beforeDrag)
                     dragFrames.Add(viewer.PublishedRenderVersion);
             }
             Check(dragFrames.Count >= 2,
                 name + ": continuous 60 Hz orbit input publishes multiple frames before the drag ends");
+            Check(pendingSceneSamples > 0,
+                name + ": grid and marker projection stay synchronized with the published path during continuous orbit");
             viewer.EndInteractiveRender(); Capture();
             await viewer.WaitForRenderAsync(); Capture();
+            ValidateDisplayedScene();
             Check(viewer.PublishedViewVersion == viewer.DesiredViewVersion
                 && viewer.PublishedRenderVersion == viewer.RequestedRenderVersion && !viewer.RenderPending,
                 name + ": ending an orbit publishes the detailed view for the final camera position");
+
+            long beforePanZoom = viewer.PublishedRenderVersion;
+            int pendingBeforePanZoom = pendingSceneSamples;
+            var panZoomFrames = new HashSet<long>();
+            for (int i = 0; i < 90; i++)
+            {
+                viewer.PanInteractive(i < 45 ? 7 : -7, i < 45 ? -3 : 3);
+                viewer.ZoomInteractive(i < 45 ? 1.015 : 1 / 1.015);
+                if (i % 10 == 0) { Capture(); ValidateDisplayedScene(); }
+                await Task.Delay(16);
+                if (viewer.PublishedRenderVersion > beforePanZoom)
+                    panZoomFrames.Add(viewer.PublishedRenderVersion);
+            }
+            Check(panZoomFrames.Count >= 2 && pendingSceneSamples > pendingBeforePanZoom,
+                name + ": continuous pan and zoom publish multiple synchronized frames while work remains pending");
+            viewer.EndInteractiveRender(); Capture();
+            await viewer.WaitForRenderAsync(); Capture();
+            ValidateDisplayedScene();
+            Check(viewer.PublishedViewVersion == viewer.DesiredViewVersion
+                && viewer.PublishedRenderVersion == viewer.RequestedRenderVersion && !viewer.RenderPending,
+                name + ": ending pan and zoom publishes the detailed final camera without losing input");
+
+            // Keep the preceding bitmap visible through a real layout change. Its
+            // projection must retain the old image dimensions until replacement.
+            var beforeResize = viewer.GetPublishedPathCamera();
+            viewer.Width = viewer.ActualWidth - 137;
+            viewer.Height = viewer.ActualHeight - 83;
+            viewer.UpdateLayout(); Capture();
+            ValidateDisplayedScene();
+            Check(beforeResize is { } previousCamera && viewer.RenderPending
+                && viewer.GetDisplayedCamera() == previousCamera
+                && Math.Abs(viewer.ActualWidth - previousCamera.Width) > 100,
+                name + ": a pending resize preserves the previous path projection without stretching the bitmap");
+            await viewer.WaitForRenderAsync(); Capture();
+            ValidateDisplayedScene();
+            Check(Math.Abs(viewer.GetDisplayedCamera().Width - viewer.ActualWidth) < 1e-6
+                && Math.Abs(viewer.GetDisplayedCamera().Height - viewer.ActualHeight) < 1e-6,
+                name + ": completed resize uses the new viewport projection for the whole scene");
+            viewer.Width = double.NaN; viewer.Height = double.NaN;
+            viewer.UpdateLayout(); Capture();
+            await viewer.WaitForRenderAsync(); Capture();
+
             var camera = new List<double>();
             var cameraUi = new List<double>();
             foreach (var view in new[] { "TOP", "FRONT", "ISO", "RIGHT", "TOP", "ISO" })
             {
                 watch.Restart(); viewer.SetView(view); Capture(); cameraUi.Add(watch.Elapsed.TotalMilliseconds);
                 await viewer.WaitForRenderAsync(); Capture(); camera.Add(watch.Elapsed.TotalMilliseconds);
+                ValidateDisplayedScene();
                 await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             }
+
+            // These pans put the complete project far outside the viewport. An
+            // infinite world grid must still cover every edge at both zoom limits.
+            foreach (var view in new[] { "TOP", "ISO", "FRONT", "RIGHT" })
+            {
+                viewer.SetView(view); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                viewer.PanInteractive(viewer.ActualWidth * 6, -viewer.ActualHeight * 5);
+                viewer.ZoomInteractive(.001);
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                viewer.PanInteractive(-1_000_000, 1_000_000);
+                viewer.ZoomInteractive(1_000_000);
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                Check(true, name + ": " + view + " grid reaches all viewport edges after large pans and both zoom limits");
+            }
+            foreach (double elevation in new[] { 1e-8, .149, .151, -.149, -.151 })
+            {
+                viewer.SetView("FRONT");
+                viewer.OrbitInteractive(.7, elevation);
+                viewer.EndInteractiveRender(); Capture();
+                await viewer.WaitForRenderAsync(); Capture();
+                ValidateDisplayedScene();
+                ValidateCameraBasis();
+            }
+            Check(true, name + ": shallow views on both sides of the grid-plane switch remain finite, bounded and fully covered");
             viewer.SetView("FRONT"); Capture();
             viewer.SetView("TOP"); Capture();
             await viewer.WaitForRenderAsync();
@@ -186,6 +268,8 @@ public partial class MainWindow
                 durationHours = program.EstimatedDuration.TotalHours, parseMs, allocatedBytes,
                 initialMs, playbackMs = playback, cameraMs = camera, cameraUiMs = cameraUi,
                 framesPublishedDuringContinuousOrbit = dragFrames.Count,
+                framesPublishedDuringContinuousPanZoom = panZoomFrames.Count,
+                synchronizedSceneSamples = sceneSamples, synchronizedPendingSceneSamples = pendingSceneSamples,
                 maximumUiGapMs = maximumUiGap, inputTicks = beats, viewer.RenderedSegmentCount,
                 viewer.RenderMilliseconds, retainedManagedBytes = GC.GetTotalMemory(false) });
             File.WriteAllText(Path.Combine(folder, "performance-measurements.json"),
@@ -195,6 +279,95 @@ public partial class MainWindow
             await viewer.WaitForRenderAsync();
             Check(!viewer.RenderPending && viewer.RenderedSegmentCount == 0,
                 name + ": clearing the file cancels rendering and discards the old path image");
+
+            void ValidateCameraBasis()
+            {
+                var direction = viewer.CameraDirection;
+                var right = viewer.CameraRight;
+                var up = viewer.CameraUp;
+                bool Unit(Vector3D value) => double.IsFinite(value.X) && double.IsFinite(value.Y)
+                    && double.IsFinite(value.Z) && Math.Abs(value.LengthSquared - 1) < 1e-9;
+                Require(Unit(direction) && Unit(right) && Unit(up)
+                    && Math.Abs(Vector3D.DotProduct(direction, right)) < 1e-9
+                    && Math.Abs(Vector3D.DotProduct(direction, up)) < 1e-9
+                    && Math.Abs(Vector3D.DotProduct(right, up)) < 1e-9
+                    && (Vector3D.CrossProduct(right, up) - direction).Length < 1e-9,
+                    "interactive camera basis stays finite, orthonormal and right-handed");
+                Require(Math.Abs(viewer.OrbitPitch) <= Math.PI / 2 + 1e-12
+                    && (Math.Abs(viewer.OrbitRoll) > 1e-9 || up.Z >= -1e-9),
+                    "ordinary orbit remains upright and cannot pitch through a pole");
+            }
+
+            void ValidateDisplayedScene()
+            {
+                Require(viewer.GetPublishedPathCamera() is not null, "scene validation has a published path");
+                var pathCamera = viewer.GetPublishedPathCamera()!.Value;
+                Require(viewer.GetDisplayedCamera() == pathCamera,
+                    "displayed grid and marker camera exactly matches the visible path frame");
+                foreach (var position in new[] { program.Min, program.Max, new AxisPosition(0, 0, 0),
+                    new AxisPosition(program.Min.X + 1.7, program.Max.Y - 3.1, program.Min.Z + 2.3) })
+                {
+                    // Deliberately independent of ToolpathCamera.Project.
+                    double x = position.X - pathCamera.Center.X, y = position.Y - pathCamera.Center.Y,
+                        z = position.Z - pathCamera.Center.Z;
+                    var expected = new Point(pathCamera.Width / 2 + pathCamera.PanX + pathCamera.Scale
+                        * (x * pathCamera.Right.X + y * pathCamera.Right.Y + z * pathCamera.Right.Z),
+                        pathCamera.Height / 2 + pathCamera.PanY - pathCamera.Scale
+                        * (x * pathCamera.Up.X + y * pathCamera.Up.Y + z * pathCamera.Up.Z));
+                    Require((viewer.ProjectDisplayedPoint(position) - expected).Length < 1e-5,
+                        "overlay projection agrees with the published raster camera for world points");
+                }
+
+                var lines = viewer.GetDisplayedGridLines();
+                double width = viewer.ActualWidth, height = viewer.ActualHeight;
+                Require(lines.Count is > 3 and <= 512, "grid generation stays bounded with visible lines");
+                var normal = Vector3D.CrossProduct(pathCamera.Right, pathCamera.Up);
+                Vector3D u = new(1, 0, 0), v = new(0, 1, 0);
+                var gridOrigin = new AxisPosition(0, 0, Math.Min(0, program.Min.Z));
+                if (Math.Abs(normal.Z) < .15)
+                {
+                    gridOrigin = new AxisPosition(0, 0, 0);
+                    v = new Vector3D(0, 0, 1);
+                    if (Math.Abs(normal.X) > Math.Abs(normal.Y)) u = new Vector3D(0, 1, 0);
+                }
+                Vector ScreenAxis(Vector3D axis) => new(Vector3D.DotProduct(axis, pathCamera.Right),
+                    -Vector3D.DotProduct(axis, pathCamera.Up));
+                var axisU = ScreenAxis(u); axisU.Normalize();
+                var axisV = ScreenAxis(v); axisV.Normalize();
+                var origin = viewer.ProjectDisplayedPoint(gridOrigin);
+                bool left = false, rightEdge = false, top = false, bottom = false;
+                foreach (var line in lines)
+                {
+                    var vector = line.End - line.Start;
+                    Require(vector.Length > 1e-5, "grid lines have nonzero clipped length");
+                    vector.Normalize();
+                    Require(Math.Min(Math.Abs(Vector.CrossProduct(vector, axisU)),
+                        Math.Abs(Vector.CrossProduct(vector, axisV))) < 1e-6,
+                        "visible grid directions match the visible path camera");
+                    if (line.IsAxis)
+                        Require(Math.Abs(Vector.CrossProduct(origin - line.Start, vector)) < 1e-4,
+                            "visible grid axes remain anchored to the projected world origin");
+                    foreach (var point in new[] { line.Start, line.End })
+                    {
+                        Require(double.IsFinite(point.X) && double.IsFinite(point.Y)
+                            && point.X >= -1e-6 && point.X <= width + 1e-6
+                            && point.Y >= -1e-6 && point.Y <= height + 1e-6,
+                            "grid endpoints remain finite and inside the current viewport");
+                        left |= Math.Abs(point.X) < 1e-6;
+                        rightEdge |= Math.Abs(point.X - width) < 1e-6;
+                        top |= Math.Abs(point.Y) < 1e-6;
+                        bottom |= Math.Abs(point.Y - height) < 1e-6;
+                    }
+                }
+                Require(left && rightEdge && top && bottom, "world grid reaches all four viewport edges");
+                sceneSamples++;
+                if (viewer.RenderPending) pendingSceneSamples++;
+            }
+
+            void Require(bool condition, string description)
+            {
+                if (!condition) throw new InvalidOperationException(name + ": " + description);
+            }
         }
 
         RenderTargetBitmap Capture()

@@ -1,3 +1,46 @@
+G-code workspace revision 7 - upright orbit and synchronized grid (2026-10-12)
+Branch: codex/gcode-workspace
+Package: release/gcode-workspace-v7/MillBeam.exe
+Release publish succeeded with zero warnings/errors. The exact packaged EXE
+passed scripts/ci-smoke.ps1: 274 controller UI, 1943 job UI, 31 shutdown,
+and 51 update dialog checks. The packaged performance suite passed 67 checks
+using the supplied Finishing.nc plus the generated two-million-move job.
+
+Ordinary orbit now uses world-Z heading and clamped +/-90-degree elevation.
+Persistent heading at the poles prevents flips when reversing a drag. The
+cube's explicit quarter-turn roll and all 26 face/edge/corner selections
+remain available. Shift+middle-drag also orbits; normal middle/right drag
+still pans. Thirteen camera checks cover repeated/reversed mixed input,
+world-Z yaw, finite orthonormal orientation, oversized pitch, pole recovery,
+explicit roll and neighboring-face selection from Top/Bottom.
+
+The published path image, grid and preview/live marker share one camera
+snapshot during orbit, pan, zoom and resize. A pending image is not stretched
+to a new viewport size. World-anchored grid lines are clipped to all viewport
+edges, with adaptive spacing and bounded work; near edge-on XY views use the
+XZ or YZ plane. Grid geometry is cached between unchanged overlay updates.
+The harness independently checks projection, actual grid directions and
+endpoints, all four viewport edges, extreme pans/zoom limits, shallow views,
+continuous frame publication, and the final detailed camera after release.
+
+Finishing.nc: 26,112,848 bytes; 1,522,160 commands; 1,522,156 path segments;
+estimated duration 08:04:58.1722829. Local read/parse measured 627 ms and the
+first rendered view another 722 ms. Playback redraw/capture measured 27-32 ms;
+complete camera changes 75-197 ms in a 1000x700 test window. During continuous
+input, 26 orbit and 27 pan/zoom frames published before interaction stopped.
+All 49 scene samples agreed with the visible path camera, including 22 taken
+while work was pending. The two-million-move synthetic test also passed.
+These timings are local benchmark observations, not guaranteed frame rates.
+
+Evidence: ui-test-results/gcode-v7/performance and smoke. The final packaged
+app imported Finishing.nc through its file dialog; long/mixed orbit drags,
+pole recovery, zoom-out, Front and Home views were visually checked. Grid
+coverage was inspected in both angled and head-on views. The v7 build is
+left open, disconnected, with Finishing.nc loaded. No physical port or CNC
+hardware was used. User files and machine commands were not modified.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 6 - large-file responsiveness (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v6/MillBeam.exe

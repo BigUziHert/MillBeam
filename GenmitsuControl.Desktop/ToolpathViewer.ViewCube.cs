@@ -17,13 +17,20 @@ public sealed partial class ToolpathViewer
     private Vector3D _cameraDirection = Unit(new Vector3D(1, -1, 1));
     private Vector3D _cameraRight = Unit(new Vector3D(1, 1, 0));
     private Vector3D _cameraUp = Unit(new Vector3D(-1, 1, 2));
+    private double _orbitHeading = Math.PI / 4;
+    private double _orbitPitch = Math.Asin(1 / Math.Sqrt(3));
+    private double _orbitRoll;
     private string? _cubeHover;
     private bool _cubeAreaHovered;
     private bool _cubeDragging;
     private double _cubeDragDistance;
 
     internal Vector3D CameraDirection => _cameraDirection;
+    internal Vector3D CameraRight => _cameraRight;
     internal Vector3D CameraUp => _cameraUp;
+    internal double OrbitHeading => _orbitHeading;
+    internal double OrbitPitch => _orbitPitch;
+    internal double OrbitRoll => _orbitRoll;
     internal double ViewCubeOpacity => _cubeAreaHovered || _cubeDragging ? 1 : 0.45;
     internal sealed record ViewCubeTarget(string Name, string Kind, Point Center);
 
@@ -45,12 +52,12 @@ public sealed partial class ToolpathViewer
         switch (target.Name)
         {
             case "HOME": SetView("ISO"); break;
-            case "ROTATE-LEFT": RotateCamera(_cameraDirection, -Math.PI / 2); break;
-            case "ROTATE-RIGHT": RotateCamera(_cameraDirection, Math.PI / 2); break;
-            case "VIEW-LEFT": OrbitCamera(Math.PI / 2, 0); break;
-            case "VIEW-RIGHT": OrbitCamera(-Math.PI / 2, 0); break;
-            case "VIEW-UP": OrbitCamera(0, Math.PI / 2); break;
-            case "VIEW-DOWN": OrbitCamera(0, -Math.PI / 2); break;
+            case "ROTATE-LEFT": RollCamera(-Math.PI / 2); break;
+            case "ROTATE-RIGHT": RollCamera(Math.PI / 2); break;
+            case "VIEW-LEFT": SelectAdjacentView(_cameraUp, -Math.PI / 2); break;
+            case "VIEW-RIGHT": SelectAdjacentView(_cameraUp, Math.PI / 2); break;
+            case "VIEW-UP": SelectAdjacentView(_cameraRight, -Math.PI / 2); break;
+            case "VIEW-DOWN": SelectAdjacentView(_cameraRight, Math.PI / 2); break;
             default: SetCameraDirection(target.Direction); Fit(); break;
         }
         _cubeHover = null;
@@ -116,33 +123,57 @@ public sealed partial class ToolpathViewer
 
     private void SetCameraDirection(Vector3D direction)
     {
-        _cameraDirection = Unit(direction);
-        var referenceUp = Math.Abs(_cameraDirection.Z) > 0.999
-            ? new Vector3D(0, Math.Sign(_cameraDirection.Z), 0) : new Vector3D(0, 0, 1);
-        _cameraRight = Unit(Vector3D.CrossProduct(referenceUp, _cameraDirection));
-        _cameraUp = Unit(Vector3D.CrossProduct(_cameraDirection, _cameraRight));
-        InvalidateGeometry();
+        direction = Unit(direction);
+        _orbitHeading = direction.X * direction.X + direction.Y * direction.Y > 1e-20
+            ? Math.Atan2(direction.X, -direction.Y) : 0;
+        _orbitPitch = Math.Asin(Math.Clamp(direction.Z, -1, 1));
+        _orbitRoll = 0;
+        ApplyOrbitOrientation();
     }
 
     private void OrbitCamera(double horizontal, double vertical)
     {
-        RotateCamera(_cameraUp, -horizontal);
-        RotateCamera(_cameraRight, -vertical);
+        if (!double.IsFinite(horizontal) || !double.IsFinite(vertical)) return;
+        // Heading always rotates around world Z. Elevation stops at the poles,
+        // while its heading remains defined even when the eye is exactly above
+        // or below the project. Dragging back therefore cannot flip the view.
+        _orbitHeading = WrapAngle(_orbitHeading - horizontal);
+        _orbitPitch = Math.Clamp(_orbitPitch + vertical, -Math.PI / 2, Math.PI / 2);
+        ApplyOrbitOrientation();
     }
 
-    private void RotateCamera(Vector3D axis, double angle)
+    private void RollCamera(double angle)
     {
-        axis = Unit(axis);
-        static Vector3D RotateAround(Vector3D value, Vector3D axis, double angle) =>
-            value * Math.Cos(angle) + Vector3D.CrossProduct(axis, value) * Math.Sin(angle)
-            + axis * Vector3D.DotProduct(axis, value) * (1 - Math.Cos(angle));
-        _cameraDirection = Unit(RotateAround(_cameraDirection, axis, angle));
-        _cameraUp = Unit(RotateAround(_cameraUp, axis, angle));
-        // Re-orthogonalize after every interaction so long drag sessions do not accumulate skew.
-        _cameraRight = Unit(Vector3D.CrossProduct(_cameraUp, _cameraDirection));
+        _orbitRoll = WrapAngle(_orbitRoll + angle);
+        ApplyOrbitOrientation();
+    }
+
+    private void SelectAdjacentView(Vector3D axis, double angle)
+    {
+        // Cube arrows select a neighboring face using the displayed screen
+        // axes, including at Top/Bottom. They are discrete view selections,
+        // rather than constrained drag steps that could stop at the pole.
+        var direction = _cameraDirection * Math.Cos(angle)
+            + Vector3D.CrossProduct(axis, _cameraDirection) * Math.Sin(angle)
+            + axis * Vector3D.DotProduct(axis, _cameraDirection) * (1 - Math.Cos(angle));
+        SetCameraDirection(direction);
+    }
+
+    private void ApplyOrbitOrientation()
+    {
+        double sinHeading = Math.Sin(_orbitHeading), cosHeading = Math.Cos(_orbitHeading);
+        double sinPitch = Math.Sin(_orbitPitch), cosPitch = Math.Cos(_orbitPitch);
+        _cameraDirection = Unit(new Vector3D(sinHeading * cosPitch, -cosHeading * cosPitch, sinPitch));
+        var uprightRight = new Vector3D(cosHeading, sinHeading, 0);
+        var uprightUp = new Vector3D(-sinHeading * sinPitch, cosHeading * sinPitch, cosPitch);
+        // Only an explicit roll control changes roll; ordinary mixed dragging
+        // cannot accumulate it. Rebuilding this basis also prevents drift.
+        _cameraRight = Unit(uprightRight * Math.Cos(_orbitRoll) + uprightUp * Math.Sin(_orbitRoll));
         _cameraUp = Unit(Vector3D.CrossProduct(_cameraDirection, _cameraRight));
         InvalidateGeometry();
     }
+
+    private static double WrapAngle(double value) => Math.IEEERemainder(value, Math.PI * 2);
 
     private static Vector3D Unit(Vector3D value)
     {

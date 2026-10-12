@@ -14,7 +14,7 @@ namespace GenmitsuControl.Desktop;
 /// </summary>
 public sealed partial class ToolpathViewer : FrameworkElement
 {
-    private const string ViewportHelp = "Drag to orbit · Mouse wheel to zoom · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
+    private const string ViewportHelp = "Drag or Shift + middle drag to orbit · Mouse wheel to zoom · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
     private static readonly Brush BackgroundBrush = Brush("#F3F9FF");
     private static readonly Brush InkBrush = Brush("#193853");
     private static readonly Brush MutedBrush = Brush("#6C859A");
@@ -125,6 +125,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _renderWorker?.Dispose();
         _renderWorker = null;
         _pathFrame = null;
+        _pathCamera = null;
         _renderError = null;
         _interactiveRender = false;
         _detailTimer.Stop();
@@ -192,7 +193,10 @@ public sealed partial class ToolpathViewer : FrameworkElement
         dc.DrawRectangle(BackgroundBrush, null, new Rect(RenderSize));
         UpdateScale();
         if (_geometryDirty && !_renderSuspended) RequestPathRender();
-        DrawGrid(dc);
+        // Present one camera snapshot for the whole scene. A cached path may lag
+        // the desired camera during interaction, but its grid and markers must not.
+        _displayedCamera = _pathFrame is not null && _pathCamera is { } camera ? camera : CurrentCamera();
+        DrawGrid(dc, _displayedCamera);
 
         if (_program is { HasMotion: true })
         {
@@ -200,10 +204,11 @@ public sealed partial class ToolpathViewer : FrameworkElement
             {
                 // These frozen bitmaps are retained between overlay updates.
                 // Marker movement and cube hover never re-rasterize the path.
-                if (ShowRapids) dc.DrawImage(frame.Rapids, new Rect(RenderSize));
-                dc.DrawImage(frame.Cuts, new Rect(RenderSize));
+                var imageBounds = new Rect(0, 0, _displayedCamera.Width, _displayedCamera.Height);
+                if (ShowRapids) dc.DrawImage(frame.Rapids, imageBounds);
+                dc.DrawImage(frame.Cuts, imageBounds);
             }
-            if (!RenderPending) DrawMarker(dc);
+            if (_pathFrame is not null) DrawMarker(dc);
         }
         else
         {
@@ -253,6 +258,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         if (_program is not { HasMotion: true } program || ActualWidth < 1 || ActualHeight < 1)
         {
             _pathFrame = null;
+            _pathCamera = null;
             PublishedRenderVersion = version;
             PublishedViewVersion = viewVersion;
             _renderAwaiting = false;
@@ -281,6 +287,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
                     || request.ProgramCancellation.IsCancellationRequested || version != RequestedRenderVersion || version <= PublishedRenderVersion
                     || !ReferenceEquals(request.Program, _program)) return;
                 _pathFrame = frame;
+                _pathCamera = new ToolpathCamera(request.Center, request.Right, request.Up, request.Scale,
+                    request.PanX, request.PanY, request.Width, request.Height);
                 PublishedRenderVersion = version;
                 PublishedViewVersion = viewVersion;
                 _renderAwaiting = false;
@@ -301,6 +309,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
                 if (version != RequestedRenderVersion || _renderSuspended || request.Cancellation.IsCancellationRequested
                     || request.ProgramCancellation.IsCancellationRequested || !ReferenceEquals(request.Program, _program)) return;
                 _pathFrame = null;
+                _pathCamera = null;
                 _renderError = "Preview rendering failed: " + error.Message;
                 _renderAwaiting = false;
                 InvalidateVisual();
@@ -338,37 +347,11 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _fitNeeded = false;
     }
 
-    private void DrawGrid(DrawingContext dc)
-    {
-        var program = _program is { HasMotion: true } ? _program : null;
-        var span = program is null ? 120 : Math.Max(10, Math.Max(program.Max.X - program.Min.X, program.Max.Y - program.Min.Y));
-        var spacing = NiceStep(span / (DisplayInches ? 25.4 : 1) / 10) * (DisplayInches ? 25.4 : 1);
-        var floor = program is null ? 0 : Math.Min(0, program.Min.Z);
-        var minX = Math.Floor(((program?.Min.X ?? -60) - span * 0.18) / spacing) * spacing;
-        var maxX = Math.Ceiling(((program?.Max.X ?? 60) + span * 0.18) / spacing) * spacing;
-        var minY = Math.Floor(((program?.Min.Y ?? -60) - span * 0.18) / spacing) * spacing;
-        var maxY = Math.Ceiling(((program?.Max.Y ?? 60) + span * 0.18) / spacing) * spacing;
-        for (int i = 0; i < 60; i++)
-        {
-            var x = minX + i * spacing;
-            if (x > maxX + spacing * 0.01) break;
-            dc.DrawLine(Math.Abs(x) < spacing * 0.01 ? ZeroGridPen : GridPen,
-                Project(new AxisPosition(x, minY, floor)), Project(new AxisPosition(x, maxY, floor)));
-        }
-        for (int i = 0; i < 60; i++)
-        {
-            var y = minY + i * spacing;
-            if (y > maxY + spacing * 0.01) break;
-            dc.DrawLine(Math.Abs(y) < spacing * 0.01 ? ZeroGridPen : GridPen,
-                Project(new AxisPosition(minX, y, floor)), Project(new AxisPosition(maxX, y, floor)));
-        }
-    }
-
     private void DrawMarker(DrawingContext dc)
     {
         var position = _toolPosition ?? _previewPosition;
         if (position is null) return;
-        var point = Project(position);
+        var point = ProjectDisplayedPoint(position);
         if (point.X < -12 || point.Y < -12 || point.X > ActualWidth + 12 || point.Y > ActualHeight + 12) return;
         var brush = _toolPosition is null ? PreviewBrush : LiveBrush;
         dc.DrawEllipse(Brushes.White, FrozenPen(brush, 2), point, 6, 6);
@@ -392,12 +375,6 @@ public sealed partial class ToolpathViewer : FrameworkElement
         dc.DrawRoundedRectangle(BackgroundBrush, null, new Rect(center.X - cardWidth / 2, center.Y - 26, cardWidth, 88), 10, 10);
         dc.DrawText(title, new Point(center.X - title.Width / 2, center.Y - 16));
         dc.DrawText(detail, new Point(center.X - detail.Width / 2, center.Y + 18));
-    }
-
-    private Point Project(AxisPosition position)
-    {
-        var p = Rotate(position.X - _center.X, position.Y - _center.Y, position.Z - _center.Z);
-        return new Point(ActualWidth / 2 + _pan.X + p.X * _scale, ActualHeight / 2 + _pan.Y + p.Y * _scale);
     }
 
     private Point Rotate(double x, double y, double z)
@@ -426,7 +403,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
             return;
         }
         _dragStart = e.GetPosition(this);
-        _panning = e.ChangedButton != MouseButton.Left;
+        _panning = e.ChangedButton != MouseButton.Left
+            && !(e.ChangedButton == MouseButton.Middle && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
         Cursor = _panning ? Cursors.ScrollAll : Cursors.SizeAll;
         CaptureMouse();
         e.Handled = true;
@@ -449,10 +427,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
             if (_cubeDragDistance <= 4) return;
             _cubeHover = null;
         }
-        if (_panning) _pan += delta;
+        if (_panning) PanInteractive(delta.X, delta.Y);
         else OrbitInteractive(delta.X * 0.009, delta.Y * 0.009);
-        if (_panning) MarkInteractiveRender();
-        InvalidateGeometry();
         e.Handled = true;
     }
 
@@ -501,9 +477,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
-        MarkInteractiveRender();
-        _zoom = Math.Clamp(_zoom * Math.Pow(1.15, e.Delta / 120d), 0.12, 25);
-        InvalidateGeometry();
+        ZoomInteractive(Math.Pow(1.15, e.Delta / 120d));
         e.Handled = true;
     }
 
