@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -200,6 +201,35 @@ public partial class MainWindow
         AssertLayout("loaded default workspace");
         await CaptureReady("MillBeam-job-loaded.png");
 
+        // Slider's native click-to-seek uses Track.ValueFromPoint. Exercise its actual
+        // template geometry, including the thumb inset, without moving the OS cursor.
+        var previewTrack = PreviewSlider.Template.FindName("PART_Track", PreviewSlider) as Track;
+        Assert(PreviewSlider.IsMoveToPointEnabled && previewTrack?.Thumb is not null,
+            "preview track clicks use WPF point seeking instead of page-step commands");
+        foreach (double fraction in new[] { 0.17, 0.82, 0.39, 0.95, 0, 1 })
+        {
+            PreviewSlider.Value = fraction < 0.5 ? 0.8 : 0.2;
+            UpdateLayout();
+            double inset = previewTrack!.Thumb.ActualWidth / 2;
+            var point = new Point(inset + fraction * (previewTrack.ActualWidth - 2 * inset), previewTrack.ActualHeight / 2);
+            double mapped = previewTrack.ValueFromPoint(point);
+            Assert(Math.Abs(mapped - fraction) < 1e-9,
+                $"preview track position {fraction:P0} seeks there independently of the previous thumb position");
+        }
+        PreviewSlider.Value = 0.4;
+        Slider.IncreaseSmall.Execute(null, PreviewSlider);
+        Assert(Math.Abs(PreviewSlider.Value - (0.4 + PreviewSlider.SmallChange)) < 1e-9,
+            "preview retains its native keyboard small-step behavior");
+        Slider.DecreaseSmall.Execute(null, PreviewSlider);
+        Assert(Math.Abs(PreviewSlider.Value - 0.4) < 1e-9,
+            "preview keyboard steps remain reversible");
+        UpdateLayout();
+        previewTrack!.Thumb.RaiseEvent(new DragDeltaEventArgs((previewTrack.ActualWidth - previewTrack.Thumb.ActualWidth) * 0.2, 0)
+            { RoutedEvent = Thumb.DragDeltaEvent });
+        Assert(Math.Abs(PreviewSlider.Value - 0.6) < 1e-9,
+            "native preview thumb dragging still follows the track distance");
+        PreviewSlider.Value = 0;
+
         var beforeScrub = ViewerPixels();
         PreviewSlider.Value = 0.6;
         Assert(!beforeScrub.SequenceEqual(ViewerPixels()), "scrubbing visibly changes the toolpath preview marker");
@@ -222,7 +252,12 @@ public partial class MainWindow
                 PreviewSpeedLabels[speed] + " is displayed without changing the job estimate");
             if (speed < PreviewSpeeds.Length - 1) Click(PreviewFasterButton);
         }
-        Assert(!PreviewFasterButton.IsEnabled, "preview speed cannot exceed 32x");
+        Assert(PreviewSpeedText.Text == "128x" && !PreviewFasterButton.IsEnabled, "preview speed cannot exceed 128x");
+        PreviewSlider.Value = 0.99;
+        Click(PreviewPlayButton);
+        AdvancePreview(TimeSpan.FromSeconds(estimate.TotalSeconds * 0.02 / 128));
+        Assert(PreviewSlider.Value == 1 && !_previewTimer.IsEnabled && _controller is null,
+            "128x playback clamps an overshooting tick to the end and pauses without connecting a controller");
         Click(PreviewStartButton);
         Assert(PreviewSlider.Value == 0, "beginning control resets the preview position");
         Click(PreviewPlayButton);
@@ -243,6 +278,11 @@ public partial class MainWindow
             await JobViewer.WaitForRenderAsync();
             Assert(!beforeView.SequenceEqual(ViewerPixels()), view + " changes the actual rendered projection");
         }
+        async Task PresentViewer()
+        {
+            await JobViewer.WaitForRenderAsync();
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        }
         var cubeRegions = new HashSet<string>();
         foreach (var x in new[] { "LEFT", "RIGHT" })
         foreach (var y in new[] { "FRONT", "BACK" })
@@ -250,10 +290,12 @@ public partial class MainWindow
         {
             var corner = $"{x}-{y}-{z}";
             JobViewer.SetView(corner);
+            await PresentViewer();
             var regions = JobViewer.GetViewCubeTargets().Where(target => target.Kind != "Control").ToArray();
             foreach (var region in regions)
             {
                 JobViewer.SetView(corner);
+                await PresentViewer();
                 Assert(JobViewer.ActivateViewCube(region.Center), region.Name + " responds to its visible cube hit region");
                 var expected = new Vector3D();
                 foreach (var part in region.Name.Split('-'))
@@ -284,6 +326,7 @@ public partial class MainWindow
         foreach (var face in new[] { "FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM" })
         {
             JobViewer.SetView(face);
+            await PresentViewer();
             JobViewer.UpdateViewCubeHover(new Point(-1, -1));
             Assert(CubeControls().Length == 0 && Math.Abs(JobViewer.ViewCubeOpacity - 0.45) < 1e-9,
                 face + " hides floating controls and fades the cube while the pointer is away");
@@ -300,37 +343,42 @@ public partial class MainWindow
         foreach (var oblique in new[] { "RIGHT-FRONT", "RIGHT-TOP", "RIGHT-FRONT-TOP", "LEFT-BACK-BOTTOM" })
         {
             JobViewer.SetView(oblique);
+            await PresentViewer();
             HoverCube();
             Assert(CubeControls().SequenceEqual(new[] { "HOME" }),
                 oblique + " exposes only Home and hides face-only rotation controls");
         }
         JobViewer.SetView("FRONT");
+        await PresentViewer();
         JobViewer.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(JobViewer)!,
             Environment.TickCount, Key.Right) { RoutedEvent = Keyboard.KeyDownEvent });
+        await PresentViewer();
         HoverCube();
         Assert(Math.Abs(Vector3D.DotProduct(JobViewer.CameraDirection, new Vector3D(0, -1, 0)) - Math.Cos(Math.PI / 12)) < 1e-9
             && CubeControls().SequenceEqual(new[] { "HOME" }),
             "a fifteen-degree orbit hides rotation and adjacent-face controls while preserving Home");
-        void CubeControl(string name)
+        async Task CubeControl(string name)
         {
             HoverCube();
             var target = JobViewer.GetViewCubeTargets().Single(target => target.Name == name);
             Assert(JobViewer.ActivateViewCube(target.Center), name + " responds to its cube control");
+            await PresentViewer();
         }
         JobViewer.SetView("FRONT");
+        await PresentViewer();
         var upBeforeRoll = JobViewer.CameraUp;
         var directionBeforeRoll = JobViewer.CameraDirection;
-        CubeControl("ROTATE-RIGHT");
+        await CubeControl("ROTATE-RIGHT");
         Assert((JobViewer.CameraDirection - directionBeforeRoll).Length < 1e-9
             && Math.Abs(Vector3D.DotProduct(upBeforeRoll, JobViewer.CameraUp)) < 1e-9,
             "cube rotation rolls the current view by ninety degrees");
         Assert(CubeControls().SequenceEqual(headOnControls), "a rolled head-on face retains its rotation controls");
-        CubeControl("ROTATE-LEFT");
+        await CubeControl("ROTATE-LEFT");
         Assert((JobViewer.CameraUp - upBeforeRoll).Length < 1e-9, "opposite cube rotation restores orientation");
-        CubeControl("VIEW-RIGHT");
+        await CubeControl("VIEW-RIGHT");
         Assert(Math.Abs(Vector3D.DotProduct(JobViewer.CameraDirection, directionBeforeRoll)) < 1e-9,
             "adjacent face arrow rotates to a perpendicular view");
-        CubeControl("HOME");
+        await CubeControl("HOME");
         var home = new Vector3D(1, -1, 1); home.Normalize();
         Assert((JobViewer.CameraDirection - home).Length < 1e-9, "cube Home restores the isometric view");
         HoverCube();
@@ -338,6 +386,7 @@ public partial class MainWindow
         await CaptureReady("MillBeam-job-view-cube.png");
         await CaptureReady("MillBeam-job-cube-isometric-active.png");
         JobViewer.SetView("FRONT");
+        await PresentViewer();
         HoverCube();
         var frontCenter = JobViewer.GetViewCubeTargets().Single(target => target.Name == "FRONT").Center;
         var cubeHome = JobViewer.GetViewCubeTargets().Single(target => target.Name == "HOME").Center;
@@ -376,10 +425,10 @@ public partial class MainWindow
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
 
         await Import("G21 G90\nG81 X10 Y10 Z-2 R1 F200\nM30", "unsupported-cycle.nc");
-        Assert(_program is null && _jobImportError is not null && JobFileName.Text == "No file loaded",
-            "an unsupported import clears the old file and exposes its error");
-        Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled,
-            "unsupported imports cannot run or leave the previous preview active");
+        Assert(_program?.Name == "pocket-example.nc" && _jobImportError is not null && JobFileName.Text == _program.Name,
+            "an unsupported import preserves the previous file and exposes its error");
+        Assert(!StartJobButton.IsEnabled && PreviewSlider.IsEnabled,
+            "the previous toolpath remains available for preview after an unsupported import");
         await CaptureReady("MillBeam-job-import-error.png");
         await Import(ExampleProgram(), "pocket-example.nc");
         Assert(PreviewSpeedText.Text == "1x", "loading another file restores the default preview speed");
@@ -473,13 +522,12 @@ public partial class MainWindow
             "tool-specific setup can be confirmed again before a subsequent import");
         const string laterToolChange = "G21 G90 G17 G94 G54\nT1M6\nG0 X10 Y10 Z5\nG1 X20 Y15 Z0 F300\nT1M6\nM30";
         await Import(laterToolChange, "unsupported-later-tool-change.nc");
-        Assert(_program is null && _jobImportError is not null && _jobImportError.Contains("M6", StringComparison.Ordinal)
-            && JobStateText.Text == "Import failed" && JobFileName.Text == "No file loaded",
+        Assert(_program?.Name == "completion-check.nc" && _jobImportError is not null && _jobImportError.Contains("M6", StringComparison.Ordinal)
+            && JobStateText.Text == "Import failed" && JobFileName.Text == "completion-check.nc",
             "an M6 after motion is rejected rather than treated as initial manual setup");
-        Assert(Equals(WorkZeroCheck.Content, "Work zero & tool checked") && WorkZeroCheck.IsChecked != true
-            && !StartJobButton.IsEnabled && !PreviewSlider.IsEnabled
-            && !JobDetails.Text.Contains("Tool: T1", StringComparison.Ordinal),
-            "a failed tool-change import clears stale setup confirmation, tool details and runnable preview");
+        Assert(Equals(WorkZeroCheck.Content, "Work zero & T1 installed") && WorkZeroCheck.IsChecked != true
+            && !StartJobButton.IsEnabled && PreviewSlider.IsEnabled && JobDetails.Text.Contains("Tool: T1", StringComparison.Ordinal),
+            "a failed tool-change import keeps the previous preview and requires renewed setup confirmation");
 
         await Import(shortProgram, "completion-check.nc");
         Assert(_program is { RequiresInitialToolSetup: true } && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled,

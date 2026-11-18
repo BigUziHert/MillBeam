@@ -17,7 +17,6 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
     public const string Repository = "BigUziHert/MillBeam";
     public const long MaximumDownloadBytes = 256L * 1024 * 1024;
     private const int MaximumMetadataBytes = 8 * 1024 * 1024;
-    private const int MaximumPages = 10;
     private static readonly Uri ApiBase = new($"https://api.github.com/repos/{Repository}/releases");
 
     // Redirects are followed explicitly only after validating their destination.
@@ -38,7 +37,7 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
         {
             JsonElement? candidate = null;
             ReleaseVersion? newest = null;
-            for (var page = 1; page <= MaximumPages; page++)
+            for (var page = 1; ; page++)
             {
                 using var response = await SendAsync(new Uri($"{ApiBase}?per_page=100&page={page}"), true, timeout.Token);
                 await EnsureSuccessAsync(response, timeout.Token);
@@ -58,9 +57,8 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
                     candidate = release.Clone();
                     newest = version;
                 }
-                if (document.RootElement.GetArrayLength() < 100) break;
-                if (page == MaximumPages)
-                    throw new UpdateException("GitHub returned too many releases to check safely. Open the releases page to choose an update.");
+                if (!response.Headers.TryGetValues("Link", out var links) ||
+                    !links.Any(link => link.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase))) break;
             }
             return candidate is null ? null : ParseRelease(candidate.Value, newest!);
         }
@@ -75,7 +73,7 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
     public async Task<PreparedUpdate> DownloadAsync(UpdateRelease release, CancellationToken cancellationToken = default)
     {
         ValidateRelease(release);
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MillBeam", "Updates", Guid.NewGuid().ToString("N"));
+        var directory = Path.Combine(UpdateStaging.Root, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var filePath = Path.Combine(directory, "MillBeam.download");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

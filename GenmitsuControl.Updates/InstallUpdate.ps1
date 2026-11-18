@@ -10,10 +10,37 @@ $newProcess = $null
 $plan = $null
 $parent = $null
 $parentExited = $false
+$installLock = $null
+$ownsLock = $false
 
 function Write-Result([string]$status, [string]$message) {
-    $json = @{ Status = $status; Message = $message; TimestampUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText($resultPath, $json)
+    $json = @{ Status = $status; Message = $message; TargetPath = $plan.TargetPath; TimestampUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText("$resultPath.tmp", $json)
+    if ([IO.File]::Exists($resultPath)) { [IO.File]::Replace("$resultPath.tmp", $resultPath, [System.Management.Automation.Language.NullString]::Value) }
+    else { [IO.File]::Move("$resultPath.tmp", $resultPath) }
+}
+function Start-Application {
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $plan.TargetPath
+    $start.WorkingDirectory = [IO.Path]::GetDirectoryName($plan.TargetPath)
+    $start.UseShellExecute = $false
+    $start.WindowStyle = $plan.LaunchWindowStyle
+    $start.CreateNoWindow = $plan.LaunchWindowStyle -eq 'Hidden'
+    return [Diagnostics.Process]::Start($start)
+}
+function Verify-Publisher([string]$candidate) {
+    $installed = Get-AuthenticodeSignature -LiteralPath $plan.TargetPath
+    $incoming = Get-AuthenticodeSignature -LiteralPath $candidate
+    if ($installed.Status -ne 'Valid' -or $incoming.Status -ne 'Valid' -or
+        $installed.SignerCertificate.GetKeyAlgorithm() -ne $incoming.SignerCertificate.GetKeyAlgorithm() -or
+        $installed.SignerCertificate.GetPublicKeyString() -ne $incoming.SignerCertificate.GetPublicKeyString()) {
+        throw 'Automatic updates require valid Windows signatures from the same publisher key on both executables. Install a trusted signed MillBeam build manually to establish or change its publisher key.'
+    }
+    $product = [Diagnostics.FileVersionInfo]::GetVersionInfo($candidate)
+    if ($product.ProductVersion -cne $plan.Version -or
+        $product.ProductName -cne [Diagnostics.FileVersionInfo]::GetVersionInfo($plan.TargetPath).ProductName) {
+        throw 'The signed executable does not match the selected product and release version.'
+    }
 }
 function Check-Cancel {
     if ([IO.File]::Exists($cancelPath)) { throw 'Update cancelled. The installed application was left unchanged.' }
@@ -62,6 +89,16 @@ try {
         [IO.Path]::GetExtension($plan.TargetPath) -ne '.exe' -or $plan.TargetPath -eq $plan.DownloadPath) { throw 'The update file locations are invalid.' }
     Verify-OrdinaryFile $plan.TargetPath
     Verify-OrdinaryFile $plan.DownloadPath
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($plan.TargetPath.ToUpperInvariant()))).Replace('-', '') }
+    finally { $hash.Dispose() }
+    $installLock = [Threading.Mutex]::new($false, "Global\MillBeam-Update-$key")
+    try { $ownsLock = $installLock.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $ownsLock = $true }
+    if (!$ownsLock) { throw 'Another MillBeam instance is installing an update to this application folder.' }
+    if ([Diagnostics.FileVersionInfo]::GetVersionInfo($plan.TargetPath).ProductVersion -cne $plan.InstalledVersion) {
+        throw 'The installed version has changed. Check for updates again.'
+    }
     Verify-Bytes $plan.DownloadPath
     Check-Cancel
     $parent = Get-ExactParent
@@ -74,9 +111,11 @@ try {
     $replacementPath = Join-Path $targetDirectory ('.millbeam-update-' + $plan.Nonce + '.exe')
     [IO.File]::Copy($plan.DownloadPath, $replacementPath, $false)
     Verify-Bytes $replacementPath
+    Verify-Publisher $replacementPath
     $backupPath = $plan.TargetPath + '.previous'
     if ([IO.File]::Exists($backupPath)) { Verify-OrdinaryFile $backupPath }
-    [IO.File]::WriteAllText($readyPath, $plan.Nonce)
+    [IO.File]::WriteAllText("$readyPath.tmp", $plan.Nonce)
+    [IO.File]::Move("$readyPath.tmp", $readyPath)
 
     $deadline = [DateTime]::UtcNow.AddMilliseconds($plan.ParentExitTimeoutMilliseconds)
     while ($true) {
@@ -98,7 +137,7 @@ try {
         }
     }
     Verify-Bytes $plan.TargetPath
-    $newProcess = Start-Process -FilePath $plan.TargetPath -WorkingDirectory $targetDirectory -WindowStyle $plan.LaunchWindowStyle -PassThru
+    $newProcess = Start-Application
     # A process creation failure or immediate nonzero exit restores the previous executable.
     if ($newProcess.WaitForExit(1500) -and $newProcess.ExitCode -ne 0) { throw 'The updated application exited with an error during startup.' }
     Write-Result 'Installed' 'The update was installed and MillBeam was restarted. The previous executable is saved beside it with a .previous suffix.'
@@ -119,21 +158,26 @@ catch {
                     Start-Sleep -Milliseconds 250
                 }
             }
-            Start-Process -FilePath $plan.TargetPath -WorkingDirectory ([IO.Path]::GetDirectoryName($plan.TargetPath)) -WindowStyle $plan.LaunchWindowStyle | Out-Null
             Write-Result 'RolledBack' ('The previous application was restored because the update could not start. ' + $failure)
+            (Start-Application).Dispose()
         }
-        catch { Write-Result 'RecoveryRequired' ('The update failed. The previous executable is at ' + $backupPath + '. ' + $failure + ' Recovery error: ' + $_.Exception.Message) }
+        catch {
+            $original = if ([IO.File]::Exists($backupPath)) { $backupPath } else { $plan.TargetPath }
+            Write-Result 'RecoveryRequired' ('The update failed. The previous executable is at ' + $original + '. ' + $failure + ' Recovery error: ' + $_.Exception.Message)
+        }
     }
     else {
-        if ($parentExited) {
-            try { Start-Process -FilePath $plan.TargetPath -WorkingDirectory ([IO.Path]::GetDirectoryName($plan.TargetPath)) -WindowStyle $plan.LaunchWindowStyle | Out-Null }
-            catch { $failure += ' The original application could not be reopened: ' + $_.Exception.Message }
-        }
         Write-Result 'NotInstalled' $failure
+        if ($parentExited) {
+            try { (Start-Application).Dispose() }
+            catch { Write-Result 'RecoveryRequired' ($failure + ' The original application could not be reopened: ' + $_.Exception.Message) }
+        }
     }
     exit 1
 }
 finally {
+    if ($ownsLock) { $installLock.ReleaseMutex() }
+    if ($null -ne $installLock) { $installLock.Dispose() }
     if ($null -ne $newProcess) { $newProcess.Dispose() }
     if ($null -ne $parent) { $parent.Dispose() }
     if ($null -ne $replacementPath -and [IO.File]::Exists($replacementPath)) {

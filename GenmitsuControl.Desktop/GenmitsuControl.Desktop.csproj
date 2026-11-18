@@ -20,4 +20,26 @@
     <Resource Include="Assets/MillBeam-logo.png" />
     <Resource Include="Assets/MillBeam.ico" />
   </ItemGroup>
+  <Target Name="BuildViewerGpu" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_ViewerGpuEnabled Condition="'$(OS)' == 'Windows_NT' and '$(ViewerGpuBuildEnabled)' != 'false' and '$(PlatformTarget)' != 'x86' and ('$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'win-x64')">true</_ViewerGpuEnabled>
+      <_ViewerGpuDirectory>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/$(IntermediateOutputPath)native'))</_ViewerGpuDirectory>
+      <_ViewerGpuDll>$(_ViewerGpuDirectory)/MillBeam.ViewerGpu.dll</_ViewerGpuDll>
+      <_ViewerGpuRequired Condition="'$(CI)' == 'true' or '$(ContinuousIntegrationBuild)' == 'true' or '$(RequireViewerGpu)' == 'true'">-RequireToolchain</_ViewerGpuRequired>
+    </PropertyGroup>
+    <Exec Condition="'$(_ViewerGpuEnabled)' == 'true'"
+          Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)/../scripts/build-viewer-gpu.ps1&quot; -SourcePath &quot;$(MSBuildProjectDirectory)/Native/ToolpathGpu.cpp&quot; -OutputDirectory &quot;$(_ViewerGpuDirectory)&quot; $(_ViewerGpuRequired)" />
+    <Warning Condition="'$(_ViewerGpuEnabled)' == 'true' and !Exists('$(_ViewerGpuDll)')" Code="MBGPU001"
+             Text="The optional native GPU viewer was not built because its C++ toolchain is unavailable. This build will use the CPU renderer." />
+    <ItemGroup Condition="'$(_ViewerGpuEnabled)' == 'true' and Exists('$(_ViewerGpuDll)')">
+      <None Include="$(_ViewerGpuDll)" Link="MillBeam.ViewerGpu.dll" TargetPath="MillBeam.ViewerGpu.dll"
+            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="false" />
+      <FileWrites Include="$(_ViewerGpuDirectory)/*" />
+    </ItemGroup>
+    <PropertyGroup Condition="'$(_ViewerGpuEnabled)' == 'true' and Exists('$(_ViewerGpuDll)')">
+      <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    </PropertyGroup>
+    <Delete Files="$(TargetDir)MillBeam.ViewerGpu.dll" Condition="'$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDll)')" />
+    <Delete Files="$(PublishDir)MillBeam.ViewerGpu.dll" Condition="'$(PublishDir)' != '' and ('$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDll)'))" />
+  </Target>
 </Project>

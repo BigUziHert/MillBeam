@@ -14,19 +14,24 @@ namespace GenmitsuControl.Desktop;
 /// </summary>
 public sealed partial class ToolpathViewer : FrameworkElement
 {
-    private const string ViewportHelp = "Drag or Shift + middle drag to orbit · Mouse wheel to zoom at cursor · Right or middle drag to pan · Double-click to fit · Select cube faces, edges or corners to change view";
+    private const string ViewportHelp = "Left or middle drag to orbit · Right or Shift + middle drag to pan · Wheel to zoom at cursor · Ctrl + Shift + middle drag to zoom to a box · Shift + Alt + left/middle/right drag to rotate about a screen axis · F or F6 to fit";
     private static readonly Brush BackgroundBrush = Brush("#F3F9FF");
     private static readonly Brush InkBrush = Brush("#193853");
     private static readonly Brush MutedBrush = Brush("#6C859A");
     private static readonly Brush PreviewBrush = Brush("#F5A623");
     private static readonly Brush LiveBrush = Brush("#125CD8");
-    private static readonly Pen GridPen = Pen("#DCE7EF", 0.7);
-    private static readonly Pen ZeroGridPen = Pen("#C3D5E2", 1);
+    private DrawingGroup? _borderCorners;
     private static readonly Typeface TextTypeface = new("Segoe UI");
+    private const int TextDrawingCacheLimit = 32;
+    private readonly Dictionary<TextDrawingKey, TextDrawing> _textDrawingCache = new();
+    private readonly record struct TextDrawingKey(string Text, double Size, Brush Brush, FontWeight Weight,
+        double PixelsPerDip, CultureInfo Culture, bool Centered);
+    private sealed record TextDrawing(double Width, double Height, DrawingGroup Drawing);
 
     public static readonly DependencyProperty ShowRapidsProperty = DependencyProperty.Register(
         nameof(ShowRapids), typeof(bool), typeof(ToolpathViewer),
-        new FrameworkPropertyMetadata(true, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(true, FrameworkPropertyMetadataOptions.AffectsRender,
+            (sender, _) => ((ToolpathViewer)sender).OnRapidVisibilityChanged()));
 
     public static readonly DependencyProperty DisplayInchesProperty = DependencyProperty.Register(
         nameof(DisplayInches), typeof(bool), typeof(ToolpathViewer),
@@ -54,7 +59,19 @@ public sealed partial class ToolpathViewer : FrameworkElement
     private bool _fitNeeded = true;
     private Vector _pan;
     private Point? _dragStart;
-    private bool _panning;
+    private enum Gesture { None, Orbit, Pan, ZoomBox, RotateX, RotateY, RotateZ }
+    private Gesture _gesture;
+    private MouseButton? _gestureButton;
+    private Point _pressPosition;
+    private bool _dragging;
+    private static readonly Pen ZoomBoxPen = Pen("#125CD8", 1.5);
+    public static readonly DependencyProperty ReverseZoomDirectionProperty = DependencyProperty.Register(
+        nameof(ReverseZoomDirection), typeof(bool), typeof(ToolpathViewer), new PropertyMetadata(false));
+    public bool ReverseZoomDirection
+    {
+        get => (bool)GetValue(ReverseZoomDirectionProperty);
+        set => SetValue(ReverseZoomDirectionProperty, value);
+    }
     private bool _geometryDirty = true;
     private ToolpathRenderWorker? _renderWorker;
     private ToolpathRenderWorker.Frame? _pathFrame;
@@ -68,21 +85,29 @@ public sealed partial class ToolpathViewer : FrameworkElement
     private bool _renderRequestInteractive;
     private string? _renderError;
 
-    internal bool RenderPending => !_renderSuspended && (_geometryDirty || _renderAwaiting);
+    internal bool RenderPending => !_renderSuspended && (_geometryDirty || _renderAwaiting || _orbitFocusPending);
     internal long RequestedRenderVersion { get; private set; }
     internal long PublishedRenderVersion { get; private set; }
     internal long DesiredViewVersion { get; private set; }
     internal long PublishedViewVersion { get; private set; }
-    internal int RenderedSegmentCount => _pathFrame?.Segments ?? 0;
-    internal double RenderMilliseconds => _pathFrame?.Milliseconds ?? 0;
-    internal double RenderPixelError => _pathFrame?.PixelError ?? 0;
-    internal bool RenderIsInteractive => _pathFrame?.Interactive ?? false;
+    internal int RenderedSegmentCount => _gpuDisplaying && _gpuRenderer is { } renderer
+        ? renderer.PublishedCutCount + (ShowRapids ? renderer.Rapids.Length : 0) : _pathFrame?.Segments ?? 0;
+    internal double RenderMilliseconds => _gpuDisplaying ? _gpuMilliseconds : _pathFrame?.Milliseconds ?? 0;
+    internal double RenderPixelError => _gpuDisplaying ? _gpuPixelError : _pathFrame?.PixelError ?? 0;
+    internal bool RenderIsInteractive => _gpuDisplaying ? _interactiveRender : _pathFrame?.Interactive ?? false;
     internal double ZoomFactor => _zoom;
+    // Offline comparison switch: keep the old compositor/focus policy available
+    // in the same binary so fast-drag measurements compare identical geometry.
+    internal bool UseLegacyInteractionScheduling { get; init; }
+    internal long RenderVisualCount { get; private set; }
+    internal long GeometryVisualInvalidationCount { get; private set; }
+    internal long DetailTimerRestartCount { get; private set; }
 
     public ToolpathViewer()
     {
         Focusable = true;
         ClipToBounds = true;
+
         Cursor = Cursors.Hand;
         MinWidth = 120;
         MinHeight = 150;
@@ -104,6 +129,9 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _viewRenderCancellation?.Cancel();
             _renderWorker?.Dispose();
             _renderWorker = null;
+            _focusWorker?.Dispose();
+            _focusWorker = null;
+            ResetGpuRenderer();
         };
         Loaded += (_, _) =>
         {
@@ -117,16 +145,26 @@ public sealed partial class ToolpathViewer : FrameworkElement
         };
     }
 
+    protected override void OnToolTipOpening(System.Windows.Controls.ToolTipEventArgs e)
+    {
+        string? detail = _rapidRasterFailure ?? (!_gpuDisplaying ? GpuFallbackReason : null);
+        ToolTip = detail is null ? ViewportHelp : $"{ViewportHelp}{Environment.NewLine}{detail}";
+        base.OnToolTipOpening(e);
+    }
+
     public void SetProgram(GCodeProgram? program)
     {
         _programRenderCancellation.Cancel();
         _programRenderCancellation.Dispose();
         _programRenderCancellation = new CancellationTokenSource();
         _viewRenderCancellation?.Cancel();
+        ResetGpuRenderer();
         _renderAwaiting = false;
         _renderRequestInteractive = false;
         _renderWorker?.Dispose();
         _renderWorker = null;
+        _focusWorker?.Dispose();
+        _focusWorker = null;
         _pathFrame = null;
         _pathCamera = null;
         _renderError = null;
@@ -186,12 +224,19 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
     {
         base.OnRenderSizeChanged(sizeInfo);
-        _fitNeeded = true;
+        _borderCorners = null;
+        InvalidateGeometry();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
         InvalidateGeometry();
     }
 
     protected override void OnRender(DrawingContext dc)
     {
+        RenderVisualCount++;
         base.OnRender(dc);
         if (ActualWidth < 1 || ActualHeight < 1) return;
         dc.DrawRectangle(BackgroundBrush, null, new Rect(RenderSize));
@@ -199,12 +244,22 @@ public sealed partial class ToolpathViewer : FrameworkElement
         if (_geometryDirty && !_renderSuspended) RequestPathRender();
         // Present one camera snapshot for the whole scene. A cached path may lag
         // the desired camera during interaction, but its grid and markers must not.
-        _displayedCamera = _pathFrame is not null && _pathCamera is { } camera ? camera : CurrentCamera();
+        _displayedCamera = (_gpuDisplaying || _pathFrame is not null) && _pathCamera is { } camera ? camera : CurrentCamera();
         DrawGrid(dc, _displayedCamera);
 
         if (_program is { HasMotion: true })
         {
-            if (_pathFrame is { } frame)
+            if (_gpuDisplaying && _gpuRenderer is { HasFrame: true } gpu)
+            {
+                var imageBounds = new Rect(0, 0, _displayedCamera.Width, _displayedCamera.Height);
+                if (ShowRapids && HasCurrentGpuRapidOverlay)
+                {
+                    if (_gpuRapidRenderer is { UsesCutSurface: false } rapidGpu) dc.DrawImage(rapidGpu.Image, imageBounds);
+                }
+                else if (ShowRapids && HasCurrentGpuRapidLayer && _gpuRapids is { } rapids) dc.DrawImage(rapids.Image, imageBounds);
+                dc.DrawImage(gpu.Image, imageBounds);
+            }
+            else if (_pathFrame is { } frame)
             {
                 // These frozen bitmaps are retained between overlay updates.
                 // Marker movement and cube hover never re-rasterize the path.
@@ -212,7 +267,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
                 if (ShowRapids) dc.DrawImage(frame.Rapids, imageBounds);
                 dc.DrawImage(frame.Cuts, imageBounds);
             }
-            if (_pathFrame is not null) DrawMarker(dc);
+            if (_gpuDisplaying || _pathFrame is not null) DrawMarker(dc);
         }
         else
         {
@@ -220,12 +275,40 @@ public sealed partial class ToolpathViewer : FrameworkElement
         }
 
         DrawViewCube(dc);
+        if (_gesture == Gesture.ZoomBox && _dragging && _dragStart is { } boxEnd)
+            dc.DrawRectangle(null, ZoomBoxPen, new Rect(_pressPosition, boxEnd));
         DrawText(dc, $"Work coordinates · {(DisplayInches ? "in" : "mm")}", 12, 16, 13, MutedBrush);
         if (_program is { HasMotion: true })
         {
-            var status = _renderError ?? (RenderPending ? "Updating preview…" : _pathFrame is not null && _program.Segments.Count >= 30_000
+            var status = _renderError ?? (_gpuDisplaying && ShowRapids && _rapidRasterFailure is not null && !HasCurrentGpuRapidOverlay
+                ? "Rapid preview unavailable" : !_gpuDisplaying && GpuFallbackReason is not null
+                ? "Software preview" : RenderPending ? "Updating preview…" : !_gpuDisplaying && _pathFrame is not null && _program.Segments.Count >= 30_000
                 ? "Adaptive preview · zoom in for detail" : null);
             if (status is not null) DrawText(dc, status, 11, 16, ActualHeight - 27, MutedBrush);
+        }
+        if (Parent is System.Windows.Controls.Border { CornerRadius.TopLeft: > 0 } border)
+        {
+            // Clip only the four corners optically. A rounded visual-tree clip forces
+            // WPF to mask the full D3D surface again on every composition.
+            if (_borderCorners is null)
+            {
+                var bounds = new Rect(RenderSize);
+                double radius = border.CornerRadius.TopLeft, stroke = border.BorderThickness.Left;
+                var rectangle = new RectangleGeometry(bounds);
+                var inner = new RectangleGeometry(bounds, Math.Max(0, radius - stroke), Math.Max(0, radius - stroke));
+                var outerBounds = bounds;
+                outerBounds.Inflate(stroke, stroke);
+                var outer = new RectangleGeometry(outerBounds, radius, radius);
+                _borderCorners = new DrawingGroup();
+                using (var corner = _borderCorners.Open())
+                {
+                    corner.DrawGeometry(border.BorderBrush, null, new CombinedGeometry(GeometryCombineMode.Exclude, rectangle, inner));
+                    corner.DrawGeometry(TryFindResource("Panel") as Brush ?? BackgroundBrush, null,
+                        new CombinedGeometry(GeometryCombineMode.Exclude, rectangle, outer));
+                }
+                if (_borderCorners.CanFreeze) _borderCorners.Freeze();
+            }
+            dc.DrawDrawing(_borderCorners);
         }
     }
 
@@ -238,8 +321,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
         {
             if (_geometryDirty) { UpdateScale(); RequestPathRender(); }
             var pending = _renderTask;
-            await pending;
-            if (!_geometryDirty && ReferenceEquals(pending, _renderTask))
+            await Task.WhenAll(pending, _focusTask);
+            if (!_geometryDirty && !_orbitFocusPending && ReferenceEquals(pending, _renderTask))
             {
                 if (_renderError is not null) throw new InvalidOperationException(_renderError);
                 return;
@@ -249,6 +332,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     private void RequestPathRender()
     {
+        if (TryRequestGpuRender()) return;
         // Input may arrive much faster than even a coarse frame can finish.
         // Keep only the desired camera dirty while one interactive frame runs.
         if (_interactiveRender && _renderAwaiting && _renderRequestInteractive
@@ -270,9 +354,13 @@ public sealed partial class ToolpathViewer : FrameworkElement
             return;
         }
         _renderWorker ??= new ToolpathRenderWorker();
+        // Precision fallback can precede the first orbit. Reuse the immutable
+        // index prepared with GPU geometry instead of allocating and scanning twice.
+        if (_gpuRenderer is { } renderer) _renderWorker.SetPreparedFocusIndex(renderer.FocusIndex);
+        var dpi = GetViewerDeviceScale();
         var request = new ToolpathRenderWorker.Request(program, new Vector3D(_center.X, _center.Y, _center.Z),
             _cameraRight, _cameraUp, _scale, _pan.X, _pan.Y, ActualWidth, ActualHeight, _interactiveRender,
-            _programRenderCancellation.Token, _viewRenderCancellation.Token);
+            _programRenderCancellation.Token, _viewRenderCancellation.Token, dpi.DpiScaleX, dpi.DpiScaleY);
         _renderError = null;
         _renderAwaiting = true;
         _renderRequestInteractive = request.Interactive;
@@ -291,12 +379,12 @@ public sealed partial class ToolpathViewer : FrameworkElement
                     || request.ProgramCancellation.IsCancellationRequested || version != RequestedRenderVersion || version <= PublishedRenderVersion
                     || !ReferenceEquals(request.Program, _program)) return;
                 _pathFrame = frame;
+                _gpuDisplaying = false;
                 _pathCamera = new ToolpathCamera(request.Center, request.Right, request.Up, request.Scale,
                     request.PanX, request.PanY, request.Width, request.Height);
                 PublishedRenderVersion = version;
                 PublishedViewVersion = viewVersion;
                 _renderAwaiting = false;
-                ResolvePendingOrbitFocus();
                 InvalidateVisual();
                 if (_geometryDirty && _interactiveRender)
                 {
@@ -330,27 +418,46 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _scale = _fitScale * _zoom;
             return;
         }
-        if (_program is not { HasMotion: true } program)
-        {
-            _fitScale = Math.Min(ActualWidth, ActualHeight) / 180;
-            _scale = _fitScale * _zoom;
-            _fitNeeded = false;
-            return;
-        }
-
-        double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
-        foreach (double x in new[] { program.Min.X, program.Max.X })
-        foreach (double y in new[] { program.Min.Y, program.Max.Y })
-        foreach (double z in new[] { program.Min.Z, program.Max.Z })
-        {
-            var point = Rotate(x - _center.X, y - _center.Y, z - _center.Z);
-            minX = Math.Min(minX, point.X); maxX = Math.Max(maxX, point.X);
-            minY = Math.Min(minY, point.Y); maxY = Math.Max(maxY, point.Y);
-        }
-        _fitScale = Math.Min(Math.Max(40, ActualWidth - 100) / Math.Max(10, maxX - minX),
-            Math.Max(40, ActualHeight - 120) / Math.Max(10, maxY - minY));
+        if (ActualWidth <= 0 || ActualHeight <= 0) return;
+        _fitScale = _program is { HasMotion: true } program
+            ? FitScale(program.Min, program.Max)
+            : Math.Min(ActualWidth, ActualHeight) / 180;
         _scale = _fitScale * _zoom;
         _fitNeeded = false;
+    }
+
+    private double FitScale(AxisPosition first, AxisPosition second)
+    {
+        // Projection of an axis-aligned box onto an orthographic camera axis.
+        var span = new Vector3D(Math.Abs(second.X - first.X), Math.Abs(second.Y - first.Y), Math.Abs(second.Z - first.Z));
+        double padding = span.Length * .05;
+        span += new Vector3D(padding, padding, padding);
+        if (span.LengthSquared == 0) return Math.Min(ActualWidth, ActualHeight) / 10;
+        double ProjectSpan(Vector3D axis) =>
+            Math.Abs(axis.X) * span.X + Math.Abs(axis.Y) * span.Y + Math.Abs(axis.Z) * span.Z;
+        return Math.Min(ActualWidth / ProjectSpan(_cameraRight), ActualHeight / ProjectSpan(_cameraUp));
+    }
+
+    private void ZoomToBox(Point first, Point last)
+    {
+        if (first == last) return;
+        UpdateScale();
+        var camera = CurrentCamera();
+        AxisPosition Unproject(Point point)
+        {
+            var offset = camera.Right * ((point.X - camera.Width / 2 - camera.PanX) / camera.Scale)
+                - camera.Up * ((point.Y - camera.Height / 2 - camera.PanY) / camera.Scale);
+            return new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
+        }
+        var a = Unproject(first);
+        var b = Unproject(last);
+        double zoom = FitScale(a, b) / _fitScale;
+        if (!AllowedZoom(zoom)) return;
+        _center = new AxisPosition((a.X + b.X) / 2, (a.Y + b.Y) / 2, (a.Z + b.Z) / 2);
+        _pan = default;
+        _zoom = zoom;
+        UpdateScale();
+        InvalidateGeometry();
     }
 
     private void DrawMarker(DrawingContext dc)
@@ -369,7 +476,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         double x = Math.Clamp(point.X + 13, 8, Math.Max(8, ActualWidth - size.Width - 8));
         double y = Math.Clamp(point.Y - 22, 38, Math.Max(38, ActualHeight - 24));
         dc.DrawRoundedRectangle(Brushes.White, null, new Rect(x - 4, y - 2, size.Width + 8, size.Height + 4), 3, 3);
-        dc.DrawText(size, new Point(x, y));
+        DrawText(dc, size, new Point(x, y));
     }
 
     private void DrawEmptyState(DrawingContext dc)
@@ -379,42 +486,43 @@ public sealed partial class ToolpathViewer : FrameworkElement
         var center = new Point(ActualWidth / 2, ActualHeight / 2 - 10);
         var cardWidth = Math.Min(ActualWidth - 24, Math.Max(title.Width, detail.Width) + 44);
         dc.DrawRoundedRectangle(BackgroundBrush, null, new Rect(center.X - cardWidth / 2, center.Y - 26, cardWidth, 88), 10, 10);
-        dc.DrawText(title, new Point(center.X - title.Width / 2, center.Y - 16));
-        dc.DrawText(detail, new Point(center.X - detail.Width / 2, center.Y + 18));
+        DrawText(dc, title, new Point(center.X - title.Width / 2, center.Y - 16));
+        DrawText(dc, detail, new Point(center.X - detail.Width / 2, center.Y + 18));
     }
 
-    private Point Rotate(double x, double y, double z)
+    private static Gesture GetGesture(MouseButton button, ModifierKeys modifiers) => (button, modifiers) switch
     {
-        return new Point(x * _cameraRight.X + y * _cameraRight.Y + z * _cameraRight.Z,
-            -(x * _cameraUp.X + y * _cameraUp.Y + z * _cameraUp.Z));
-    }
+        (MouseButton.Middle, ModifierKeys.Control | ModifierKeys.Shift) => Gesture.ZoomBox,
+        (MouseButton.Left, ModifierKeys.Shift | ModifierKeys.Alt) => Gesture.RotateX,
+        (MouseButton.Middle, ModifierKeys.Shift | ModifierKeys.Alt) => Gesture.RotateY,
+        (MouseButton.Right, ModifierKeys.Shift | ModifierKeys.Alt) => Gesture.RotateZ,
+        (MouseButton.Middle, ModifierKeys.Shift) or (MouseButton.Right, ModifierKeys.None) => Gesture.Pan,
+        (MouseButton.Middle or MouseButton.Left, ModifierKeys.None) => Gesture.Orbit,
+        _ => Gesture.None
+    };
 
     protected override void OnMouseDown(MouseButtonEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.ChangedButton is not (MouseButton.Left or MouseButton.Middle or MouseButton.Right)) return;
+        if (_gestureButton.HasValue) return;
+        var gesture = GetGesture(e.ChangedButton, Keyboard.Modifiers);
+        if (gesture == Gesture.None) return;
         Focus();
-        if (e.ChangedButton == MouseButton.Left && BeginViewCubeDrag(e.GetPosition(this)))
-        {
-            _dragStart = e.GetPosition(this);
-            _panning = false;
-            CaptureMouse();
-            e.Handled = true;
-            return;
-        }
-        if (e.ClickCount == 2 && e.ChangedButton == MouseButton.Left)
+        if (e.ClickCount == 2 && e.ChangedButton == MouseButton.Middle && gesture == Gesture.Orbit)
         {
             Fit();
             e.Handled = true;
             return;
         }
-        _dragStart = e.GetPosition(this);
-        _panning = e.ChangedButton != MouseButton.Left
-            && !(e.ChangedButton == MouseButton.Middle && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
-        if (_panning) ResetPointerOrbit();
-        else BeginPointerOrbit();
-        Cursor = _panning ? Cursors.ScrollAll : Cursors.SizeAll;
-        CaptureMouse();
+        if (!CaptureMouse()) return;
+        _gesture = gesture;
+        _gestureButton = e.ChangedButton;
+        _pressPosition = e.GetPosition(this);
+        _dragStart = _pressPosition;
+        _dragging = false;
+        if (gesture == Gesture.Orbit && e.ChangedButton == MouseButton.Left) BeginViewCubeDrag(_pressPosition);
+        if (gesture is Gesture.Pan or Gesture.ZoomBox) ResetPointerOrbit();
+        Cursor = gesture switch { Gesture.Pan => Cursors.ScrollAll, Gesture.ZoomBox => Cursors.Cross, _ => Cursors.SizeAll };
         e.Handled = true;
     }
 
@@ -427,24 +535,49 @@ public sealed partial class ToolpathViewer : FrameworkElement
             UpdateViewCubeHover(current);
             return;
         }
-        var delta = current - previous;
-        _dragStart = current;
-        if (_cubeDragging)
+        if (!_dragging)
         {
-            _cubeDragDistance += delta.Length;
-            if (_cubeDragDistance <= 4) return;
+            var displacement = current - _pressPosition;
+            if (Math.Abs(displacement.X) < SystemParameters.MinimumHorizontalDragDistance
+                && Math.Abs(displacement.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            _dragging = true;
             _cubeHover = null;
         }
-        if (_panning) PanInteractive(delta.X, delta.Y);
-        else OrbitPointer(delta.X, delta.Y);
+        var delta = current - previous;
+        _dragStart = current;
+        switch (_gesture)
+        {
+            case Gesture.Pan: PanInteractive(delta.X, delta.Y); break;
+            case Gesture.ZoomBox: InvalidateVisual(); break;
+            case Gesture.Orbit:
+                BeginPointerOrbit(previous);
+                OrbitPointer(delta.X, delta.Y);
+                break;
+            default:
+                if (delta.Y == 0) break;
+                BeginPointerOrbit(previous);
+                RotateAboutScreenAxis(_gesture, delta.Y);
+                break;
+        }
         e.Handled = true;
+    }
+
+    private void RotateAboutScreenAxis(Gesture gesture, double vertical)
+    {
+        if (vertical == 0 || ActualHeight <= 0) return;
+        var axis = gesture switch { Gesture.RotateX => _cameraRight, Gesture.RotateY => _cameraUp, _ => _cameraDirection };
+        double halfAngle = -vertical * 2 * Math.PI / ActualHeight;
+        MarkInteractiveRender();
+        _orbitOrientation = RotateOrbit(_orbitOrientation, axis * Math.Sin(halfAngle), Math.Cos(halfAngle));
+        ApplyOrbitOrientation();
     }
 
     protected override void OnMouseUp(MouseButtonEventArgs e)
     {
         base.OnMouseUp(e);
-        if (_dragStart is null) return;
-        if (_cubeDragging && _cubeDragDistance <= 4) ActivateViewCube(e.GetPosition(this));
+        if (e.ChangedButton != _gestureButton) return;
+        if (_cubeDragging && !_dragging) ActivateViewCube(e.GetPosition(this));
+        if (_gesture == Gesture.ZoomBox && _dragging) ZoomToBox(_pressPosition, e.GetPosition(this));
         ReleaseMouseCapture();
         e.Handled = true;
     }
@@ -452,11 +585,15 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        _gestureButton = null;
+        _gesture = Gesture.None;
         _dragStart = null;
         _cubeDragging = false;
+        _dragging = false;
         UpdateViewCubeHover(e.GetPosition(this));
         Cursor = Cursors.Hand;
         EndPointerOrbit();
+        InvalidateVisual();
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
@@ -468,12 +605,14 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (e.Key is Key.Home or Key.F or Key.Left or Key.Right or Key.Up or Key.Down)
+        if (Keyboard.Modifiers != ModifierKeys.None) return;
+        if (e.Key is Key.Home or Key.F or Key.F6 or Key.Left or Key.Right or Key.Up or Key.Down)
             ResetPointerOrbit();
         switch (e.Key)
         {
             case Key.Home: SetView("ISO"); break;
-            case Key.F: Fit(); break;
+            case Key.F:
+            case Key.F6: Fit(); break;
             case Key.Left: OrbitCamera(-Math.PI / 12, 0); break;
             case Key.Right: OrbitCamera(Math.PI / 12, 0); break;
             case Key.Up: OrbitCamera(0, Math.PI / 12); break;
@@ -487,8 +626,18 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
-        ZoomInteractive(Math.Pow(1.15, e.Delta / 120d), e.GetPosition(this));
+        ZoomWheel(e.Delta, e.GetPosition(this));
         e.Handled = true;
+    }
+
+    internal void ZoomWheel(int delta, Point anchor)
+    {
+        // Fusion's PowerMill preset changes orthographic view extent linearly:
+        // +120 -> 110%, -120 -> 90%, +360 -> 130% (measured through its camera API).
+        // Scale is the inverse of extent. Keep sub-notch deltas proportional and
+        // ignore an event that would make the extent zero or negative.
+        double extentFactor = 1 + (ReverseZoomDirection ? -1d : 1d) * delta / 1200d;
+        if (extentFactor > 0) ZoomInteractive(1 / extentFactor, anchor);
     }
 
     private void InvalidateGeometry()
@@ -497,32 +646,39 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _viewRenderCancellation?.Cancel();
         DesiredViewVersion++;
         _geometryDirty = true;
+        if (_gpuFrameScheduled && _gpuDisplaying && _interactiveRender)
+        {
+            // The active composition callback will draw the latest camera and invalidate
+            // the visual once, after the new surfaces are ready.
+            return;
+        }
+        GeometryVisualInvalidationCount++;
         InvalidateVisual();
     }
 
     private void MarkInteractiveRender()
     {
+        if (!_interactiveRender && _gpuRapidWork is { } work && !work.Cancellation.IsCancellationRequested)
+            InvalidateGpuRapidFrame();
         _interactiveRender = true;
+        _detailTimer.Interval = TimeSpan.FromMilliseconds(IsMouseCaptured ? 160 : 350);
+        DetailTimerRestartCount++;
         _detailTimer.Stop();
         _detailTimer.Start();
     }
 
-    /// <summary>Keep close inspection controllable without changing discrete cube/keyboard rotations.</summary>
+    /// <summary>Accumulate trackball rotations between consecutive input samples.</summary>
     internal void OrbitPointer(double horizontalPixels, double verticalPixels)
     {
         if (!double.IsFinite(horizontalPixels) || !double.IsFinite(verticalPixels)) return;
         BeginPointerOrbit();
-        // Boost close inspection, blending in before the last two wheel steps.
-        double closeZoomBoost = 1 + 0.25 * Math.Clamp((_zoom - 12) / 6, 0, 1);
-        double radiansPerPixel = 0.0028125 * (_zoom > 1 ? 1.35 : 1) * closeZoomBoost / Math.Sqrt(Math.Max(1, _zoom));
-        if (_orbitFocusPending)
-        {
-            MarkInteractiveRender();
-            _pendingOrbitHorizontal = WrapAngle(_pendingOrbitHorizontal + horizontalPixels * radiansPerPixel);
-            _pendingOrbitPitch = WrapAngle(_pendingOrbitPitch + verticalPixels * radiansPerPixel);
-            return;
-        }
-        OrbitInteractive(horizontalPixels * radiansPerPixel, verticalPixels * radiansPerPixel);
+        var position = _orbitDragPosition + new Vector(horizontalPixels, verticalPixels);
+        if (!double.IsFinite(position.X) || !double.IsFinite(position.Y)) return;
+        MarkInteractiveRender();
+        _orbitOrientation = TrackballOrbit(_orbitOrientation, _orbitDragPosition, position,
+            _orbitDragWidth, _orbitDragHeight, _orbitTrackballCenter);
+        _orbitDragPosition = position;
+        ApplyOrbitOrientation();
     }
 
     /// <summary>Shared camera/render scheduling for pointer input and the performance harness.</summary>
@@ -540,18 +696,44 @@ public sealed partial class ToolpathViewer : FrameworkElement
         InvalidateGeometry();
     }
 
-    private static double NiceStep(double value)
+    private TextDrawing MeasureText(string text, double size, Brush brush, FontWeight? weight = null, bool centered = false) =>
+        GetTextDrawing(new TextDrawingKey(text, size, brush, weight ?? FontWeights.Normal,
+            VisualTreeHelper.GetDpi(this).PixelsPerDip, CultureInfo.CurrentCulture, centered));
+
+    private TextDrawing GetTextDrawing(TextDrawingKey key)
     {
-        var power = Math.Pow(10, Math.Floor(Math.Log10(Math.Max(value, 0.000001))));
-        var fraction = value / power;
-        return (fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10) * power;
+        if (_textDrawingCache.TryGetValue(key, out var cached)) return cached;
+        var text = new FormattedText(key.Text, key.Culture, FlowDirection.LeftToRight, TextTypeface,
+            key.Size, key.Brush, null, TextFormattingMode.Display, key.PixelsPerDip);
+        if (key.Weight != FontWeights.Normal) text.SetFontWeight(key.Weight);
+        var drawing = new DrawingGroup();
+        double width = text.Width, height = text.Height;
+        // Keep the cube label's original local baseline inside the drawing. Adding
+        // a separate centering transform changes subpixel rounding in oblique views.
+        using (var context = drawing.Open())
+            context.DrawText(text, key.Centered ? new Point(-width / 2, -height / 2) : new Point());
+        drawing.Freeze();
+        cached = new TextDrawing(width, height, drawing);
+        // Stable labels fit comfortably; varying errors or DPI/culture changes must
+        // not retain an unbounded history of glyph drawings.
+        if (_textDrawingCache.Count >= TextDrawingCacheLimit) _textDrawingCache.Clear();
+        _textDrawingCache.Add(key, cached);
+        return cached;
     }
 
-    private FormattedText MeasureText(string text, double size, Brush brush) => new(text, CultureInfo.CurrentCulture,
-        FlowDirection.LeftToRight, TextTypeface, size, brush, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+    private static void DrawText(DrawingContext dc, TextDrawing text, Point point)
+    {
+        dc.PushTransform(new TranslateTransform(point.X, point.Y));
+        dc.DrawDrawing(text.Drawing);
+        dc.Pop();
+    }
 
-    private void DrawText(DrawingContext dc, string text, double size, double x, double y, Brush brush) =>
-        dc.DrawText(MeasureText(text, size, brush), new Point(x, y));
+    private void DrawText(DrawingContext dc, string text, double size, double x, double y, Brush brush)
+    {
+        var dpi = GetViewerDeviceScale();
+        DrawText(dc, MeasureText(text, size, brush),
+            new Point(Math.Round(x * dpi.DpiScaleX) / dpi.DpiScaleX, Math.Round(y * dpi.DpiScaleY) / dpi.DpiScaleY));
+    }
 
     private static Brush Brush(string color)
     {

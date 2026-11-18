@@ -28,6 +28,7 @@ jobs:
         shell: pwsh
     outputs:
       version: ${{ steps.build.outputs.version }}
+      signed: ${{ steps.sign.outputs.signed }}
     env:
       DOTNET_NOLOGO: '1'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -36,6 +37,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up .NET 8
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
@@ -46,9 +48,37 @@ jobs:
       - name: Test release publication guards offline
         run: node --test scripts/publish-release.test.cjs
 
-      - name: Test, publish, and package
+      - name: Test and build Windows executable
         id: build
-        run: ./scripts/ci-build.ps1
+        run: ./scripts/ci-build.ps1 -BuildOnly
+
+      - name: Sign release executable
+        id: sign
+        if: >-
+          github.repository == 'BigUziHert/MillBeam' && github.event_name != 'pull_request' &&
+          (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v')) &&
+          vars.MILLBEAM_SIGNING_VAULT != ''
+        env:
+          AZURE_CLIENT_ID: ${{ vars.MILLBEAM_SIGNING_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.MILLBEAM_SIGNING_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.MILLBEAM_SIGNING_CLIENT_SECRET }}
+          SIGNING_VAULT: ${{ vars.MILLBEAM_SIGNING_VAULT }}
+          SIGNING_CERT: ${{ vars.MILLBEAM_SIGNING_CERTIFICATE }}
+          TIMESTAMP_URL: ${{ vars.MILLBEAM_SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolDir = Join-Path $env:RUNNER_TEMP 'MillBeamSigningTools'
+          dotnet tool install AzureSignTool --version 7.0.1 --tool-path $toolDir
+          if ($LASTEXITCODE) { throw 'Could not install the release signing tool.' }
+          $exe = (Resolve-Path -LiteralPath 'release/win-x64/MillBeam.exe').Path
+          & (Join-Path $toolDir 'AzureSignTool.exe') sign -kvm -kvu $env:SIGNING_VAULT -kvc $env:SIGNING_CERT -tr $env:TIMESTAMP_URL -td sha256 -fd sha256 $exe
+          if ($LASTEXITCODE -or (Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'Valid') { throw 'Release signing failed.' }
+          'signed=true' >> $env:GITHUB_OUTPUT
+
+      - name: Smoke test and package the final executable
+        env:
+          BUILD_VERSION: ${{ steps.build.outputs.version }}
+        run: ./scripts/ci-package.ps1 -Version $env:BUILD_VERSION
 
       - name: Upload tested Windows build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -72,6 +102,7 @@ jobs:
     name: Publish tested GitHub update
     needs: build
     if: >-
+      needs.build.outputs.signed == 'true' &&
       github.repository == 'BigUziHert/MillBeam' &&
       github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v'))

@@ -10,7 +10,7 @@ public sealed partial class ToolpathViewer
     internal IReadOnlyList<string> ValidateCameraOrbit()
     {
         var checks = new List<string>();
-        double savedHeading = _orbitHeading, savedPitch = _orbitPitch, savedRoll = _orbitRoll;
+        var savedOrientation = _orbitOrientation;
         var savedCenter = _center;
         var savedPan = _pan;
         double savedZoom = _zoom, savedScale = _scale, savedFitScale = _fitScale;
@@ -29,8 +29,7 @@ public sealed partial class ToolpathViewer
                 && Math.Abs(Vector3D.DotProduct(_cameraDirection, _cameraRight)) < 1e-10
                 && Math.Abs(Vector3D.DotProduct(_cameraDirection, _cameraUp)) < 1e-10
                 && Math.Abs(Vector3D.DotProduct(_cameraRight, _cameraUp)) < 1e-10
-                && (Vector3D.CrossProduct(_cameraRight, _cameraUp) - _cameraDirection).Length < 1e-10
-                && Math.Abs(_orbitPitch) <= Math.PI + 1e-10;
+                && (Vector3D.CrossProduct(_cameraRight, _cameraUp) - _cameraDirection).Length < 1e-10;
         }
         void ArrangeInspection(double zoom = 20)
         {
@@ -70,24 +69,23 @@ public sealed partial class ToolpathViewer
 
             const double yaw = 0.4;
             var beforeYaw = _cameraDirection;
+            var beforeYawRight = _cameraRight;
             OrbitCamera(yaw, 0);
-            var expectedYaw = new Vector3D(beforeYaw.X * Math.Cos(yaw) + beforeYaw.Y * Math.Sin(yaw),
-                -beforeYaw.X * Math.Sin(yaw) + beforeYaw.Y * Math.Cos(yaw), beforeYaw.Z);
+            var expectedYaw = beforeYaw * Math.Cos(yaw) - beforeYawRight * Math.Sin(yaw);
             Check((_cameraDirection - expectedYaw).Length < 1e-10,
-                "horizontal orbit is a rotation about world Z with unchanged elevation");
+                "horizontal orbit follows the displayed up axis");
 
             bool alwaysValid = true;
             for (int i = 0; i < 2500; i++)
             {
                 OrbitCamera(Math.Sin(i * 0.17) * 0.021, Math.Cos(i * 0.23) * 0.012);
-                alwaysValid &= IsValidBasis() && Math.Abs(_orbitRoll) < 1e-10;
+                alwaysValid &= IsValidBasis();
             }
-            Check(alwaysValid, "repeated mixed dragging stays finite, orthonormal and right-handed without accumulating roll");
+            Check(alwaysValid, "repeated mixed dragging stays finite, orthonormal and right-handed");
 
             foreach (int pole in new[] { -1, 1 })
             {
                 SetCameraDirection(new Vector3D(0, -1, 0));
-                double heading = _orbitHeading;
                 const double step = 0.04;
                 OrbitCamera(0, pole * (Math.PI / 2 - step));
                 var beforePole = _cameraDirection;
@@ -98,37 +96,46 @@ public sealed partial class ToolpathViewer
                 var upAtPole = _cameraUp;
                 OrbitCamera(0, pole * step);
                 double expectedStepDegrees = step * 180 / Math.PI;
-                Check(Math.Abs(_orbitPitch - pole * (Math.PI / 2 + step)) < 1e-12
-                    && Math.Abs(atPole.Z - pole) < 1e-12 && _cameraDirection.Y > 0 && _cameraUp.Z < 0
+                Check(Math.Abs(atPole.Z - pole) < 1e-12 && _cameraDirection.Y > 0 && _cameraUp.Z < 0
                     && Math.Abs(Vector3D.AngleBetween(beforePole, atPole) - expectedStepDegrees) < 1e-9
                     && Math.Abs(Vector3D.AngleBetween(atPole, _cameraDirection) - expectedStepDegrees) < 1e-9
                     && Math.Abs(Vector3D.AngleBetween(beforePoleUp, upAtPole) - expectedStepDegrees) < 1e-9
                     && Math.Abs(Vector3D.AngleBetween(upAtPole, _cameraUp) - expectedStepDegrees) < 1e-9
                     && (_cameraRight - beforePoleRight).Length < 1e-10
-                    && _orbitHeading == heading && _orbitRoll == 0 && IsValidBasis(),
+                    && IsValidBasis(),
                     (pole > 0 ? "top" : "bottom") + " pole crosses smoothly toward the back with no clamp or orientation snap");
                 OrbitCamera(0, -pole * 2 * step);
                 Check((_cameraDirection - beforePole).Length < 1e-10
-                    && (_cameraUp - beforePoleUp).Length < 1e-10 && _orbitHeading == heading && IsValidBasis(),
+                    && (_cameraUp - beforePoleUp).Length < 1e-10 && IsValidBasis(),
                     (pole > 0 ? "top" : "bottom") + " pole crossing reverses to the original orientation");
 
                 SetCameraDirection(new Vector3D(0, 0, pole));
+                var snappedDirection = _cameraDirection;
                 OrbitCamera(0.7, 0);
-                double poleHeading = _orbitHeading;
+                var sidewaysDirection = _cameraDirection;
+                var sidewaysUp = _cameraUp;
                 OrbitCamera(0, pole * 0.12);
-                Check(Math.Abs(poleHeading + 0.7) < 1e-10 && _orbitHeading == poleHeading
-                    && Math.Abs(_orbitPitch - pole * (Math.PI / 2 + 0.12)) < 1e-10 && IsValidBasis(),
-                    (pole > 0 ? "top" : "bottom") + " snapped view can continue past the pole while retaining heading");
+                var expectedDirection = sidewaysDirection * Math.Cos(0.12) + sidewaysUp * Math.Sin(pole * 0.12);
+                Check(Math.Abs(Vector3D.AngleBetween(snappedDirection, sidewaysDirection) - 0.7 * 180 / Math.PI) < 1e-9
+                    && sidewaysDirection.X < 0 && (_cameraDirection - expectedDirection).Length < 1e-10
+                    && IsValidBasis(),
+                    (pole > 0 ? "top" : "bottom") + " snapped view tilts sideways at full input speed and continues vertically without a snap");
             }
 
             SetCameraDirection(new Vector3D(0, -1, 0));
             var beforeRoll = _cameraDirection;
+            var beforeRollUp = _cameraUp;
             RollCamera(Math.PI / 2);
-            OrbitCamera(0.1, Math.PI / 2 + 0.2);
-            Check(Math.Abs(_orbitRoll - Math.PI / 2) < 1e-10 && IsValidBasis(),
-                "intentional quarter-turn roll is preserved while orbit crosses a pole");
+            Check((_cameraRight - beforeRollUp).Length < 1e-10 && (_cameraDirection - beforeRoll).Length < 1e-10,
+                "intentional quarter-turn roll rotates the displayed right axis into its previous up axis");
+            var rolledDirection = _cameraDirection;
+            var rolledUp = _cameraUp;
+            OrbitCamera(0, Math.PI / 2 + 0.2);
+            Check((_cameraDirection - (rolledDirection * Math.Cos(Math.PI / 2 + .2)
+                    + rolledUp * Math.Sin(Math.PI / 2 + .2))).Length < 1e-10 && IsValidBasis(),
+                "orbit uses the intentionally rolled screen axes without a pole snap");
             SetCameraDirection(beforeRoll);
-            Check(_orbitRoll == 0 && (_cameraUp - new Vector3D(0, 0, 1)).Length < 1e-10,
+            Check((_cameraUp - new Vector3D(0, 0, 1)).Length < 1e-10,
                 "selecting an upright cube view clears the intentional roll");
 
             foreach (var direction in new[] { new Vector3D(0, 0, 1), new Vector3D(0, 0, -1) })
@@ -181,7 +188,6 @@ public sealed partial class ToolpathViewer
                 var turnDirection = _cameraDirection;
                 var turnRight = _cameraRight;
                 var turnUp = _cameraUp;
-                double turnHeading = _orbitHeading;
                 bool smoothAndCentered = true;
                 for (int i = 0; i < 720; i++)
                 {
@@ -190,8 +196,7 @@ public sealed partial class ToolpathViewer
                     OrbitCamera(0, direction * Math.PI / 180);
                     smoothAndCentered &= IsCentered(inspectedPoint) && _center == turnCenter && IsValidBasis()
                         && Math.Abs(Vector3D.AngleBetween(previousDirection, _cameraDirection) - 1) < 1e-8
-                        && Math.Abs(Vector3D.AngleBetween(previousUp, _cameraUp) - 1) < 1e-8
-                        && _orbitHeading == turnHeading && _orbitRoll == 0;
+                        && Math.Abs(Vector3D.AngleBetween(previousUp, _cameraUp) - 1) < 1e-8;
                 }
                 Check(smoothAndCentered && (_cameraDirection - turnDirection).Length < 1e-10
                     && (_cameraRight - turnRight).Length < 1e-10 && (_cameraUp - turnUp).Length < 1e-10,
@@ -267,22 +272,32 @@ public sealed partial class ToolpathViewer
             Check(IsCentered(zoomedViewportCenter) && _center == zoomedViewportCenter && _pan.Length < 1e-10,
                 "orbit after cursor zoom rotates about the new viewport center without a pan jump");
 
-            foreach (var limit in new[] { (Start: 24.0, Factor: 2.0, Bound: 25.0), (Start: 0.13, Factor: 0.5, Bound: 0.12) })
+            foreach (var bound in new[] { .000005, 10000d })
             {
-                ArrangeInspection(limit.Start);
-                var cursorDetail = OffsetFromCenter(4, -3);
-                var cursor = CurrentCamera().Project(cursorDetail);
-                ZoomInteractive(limit.Factor, cursor);
-                bool anchoredAtLimit = _zoom == limit.Bound
-                    && (CurrentCamera().Project(cursorDetail) - cursor).Length < 1e-8;
-                var limitedCamera = CurrentCamera();
-                ZoomInteractive(limit.Factor, new Point(13, 29));
-                ZoomInteractive(limit.Factor, new Point(ActualWidth - 17, ActualHeight - 31));
-                Check(anchoredAtLimit && _zoom == limit.Bound && points.All(point =>
-                        (CurrentCamera().Project(point) - limitedCamera.Project(point)).Length < 1e-8),
-                    (limit.Bound > 1 ? "maximum" : "minimum")
-                    + " zoom preserves the cursor anchor on arrival and further wheel events cannot pan the view");
+                ArrangeInspection(bound);
+                var limited = CurrentCamera();
+                ZoomInteractive(bound < 1 ? .99 : 1.01, new Point(15, 23));
+                Check(limited == CurrentCamera(), "an overshooting wheel event preserves the camera and anchor");
             }
+
+            // Reference measurements from Fusion's live orthographic camera, including
+            // a coalesced three-notch event (which differs from three separate events).
+            foreach (var wheel in new (int Delta, double Extent)[] { (120, 1.1), (-120, .9), (360, 1.3), (60, 1.05), (2400, 3), (-1080, .1) })
+            {
+                ArrangeInspection(4);
+                var detail = OffsetFromCenter(4, -3);
+                var cursor = CurrentCamera().Project(detail);
+                double beforeScale = _scale;
+                ZoomWheel(wheel.Delta, cursor);
+                Check(Math.Abs(beforeScale / _scale - wheel.Extent) < 1e-12
+                    && (CurrentCamera().Project(detail) - cursor).Length < 1e-8,
+                    $"Fusion wheel delta {wheel.Delta} preserves its {(wheel.Delta == 60 ? "interpolated" : "measured")} extent ratio and cursor anchor");
+            }
+            var beforeInvalidWheel = CurrentCamera();
+            ZoomWheel(-1200, new Point(30, 40));
+            ZoomWheel(int.MinValue, new Point(30, 40));
+            Check(CurrentCamera() == beforeInvalidWheel,
+                "wheel events that would invert the camera extent are ignored without moving the anchor");
 
             var expectedFitCenter = _program is { HasMotion: true } program
                 ? new AxisPosition((program.Min.X + program.Max.X) / 2,
@@ -296,9 +311,7 @@ public sealed partial class ToolpathViewer
         }
         finally
         {
-            _orbitHeading = savedHeading;
-            _orbitPitch = savedPitch;
-            _orbitRoll = savedRoll;
+            _orbitOrientation = savedOrientation;
             _center = savedCenter;
             _pan = savedPan;
             _zoom = savedZoom;

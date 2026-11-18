@@ -17,13 +17,14 @@ public partial class MainWindow
     private GCodeProgram? _displayedRunProgram;
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
     private readonly Stopwatch _previewClock = new();
-    private static readonly double[] PreviewSpeeds = { .25, .5, 1, 2, 4, 8, 16, 32 };
-    private static readonly string[] PreviewSpeedLabels = { "1/4x", "1/2x", "1x", "2x", "4x", "8x", "16x", "32x" };
+    private static readonly double[] PreviewSpeeds = { .25, .5, 1, 2, 4, 8, 16, 32, 64, 128 };
+    private static readonly string[] PreviewSpeedLabels = { "1/4x", "1/2x", "1x", "2x", "4x", "8x", "16x", "32x", "64x", "128x" };
     private int _previewSpeedIndex = 2;
     private readonly Stopwatch _jobClock = new();
     private bool _importing, _jobControlPending, _jobWasActive;
     private string? _jobImportError, _confirmedSetup;
     private GrblController? _confirmationController;
+    private AxisPosition? _confirmedWorkPosition;
     private CancellationTokenSource? _jobImportCancellation;
 
     private void InitializeJobWorkspace()
@@ -72,23 +73,23 @@ public partial class MainWindow
         _jobImportError = null;
         _localError = null;
         StopPreview();
-        _previewSpeedIndex = 2;
-        _program = _runProgram = _displayedRunProgram = null;
-        _jobClock.Reset();
         WorkZeroCheck.IsChecked = false;
-        JobViewer.SetProgram(null);
         RenderJobState();
         try
         {
             var input = await read();
             // Import is anchored to a neutral origin. Before running it is
             // rebuilt from the actual reported work position.
+            var rates = _controller?.Snapshot is { Connected: true } snapshot ? GCodeParser.GetRapidRates(snapshot.Settings) : null;
             var parsed = await Task.Run(() => GCodeParser.Parse(input.Text, input.Name,
-                cancellationToken: cancellation.Token), cancellation.Token);
+                cancellationToken: cancellation.Token, rapidRates: rates), cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (!parsed.HasMotion) throw new FormatException("The file contains no supported toolpath moves.");
             if (_closing) return;
             _program = parsed;
+            _runProgram = _displayedRunProgram = null;
+            _previewSpeedIndex = 2;
+            _jobClock.Reset();
             JobViewer.SetProgram(parsed);
             PreviewSlider.Value = 0;
             JobViewer.SetProgress(0);
@@ -162,11 +163,16 @@ public partial class MainWindow
         StopPreview();
         await RunUiAsync(async () =>
         {
-            _runProgram = program;
             // The controller validates once in the background against fresh coordinates.
             // RenderJobState adopts its exact run geometry when preparation finishes.
-            _jobClock.Restart();
-            try { await controller.StartJobAsync(program); }
+            var execution = controller.StartJobAsync(program, confirmedWorkPosition: _confirmedWorkPosition);
+            if (controller.Job.IsActive && !execution.IsFaulted)
+            {
+                _runProgram = program;
+                _displayedRunProgram = null;
+                _jobClock.Restart();
+            }
+            try { await execution; }
             finally
             {
                 _jobClock.Stop();
@@ -203,14 +209,16 @@ public partial class MainWindow
         if (StartJobButton is null) return;
         if (WorkZeroCheck.IsChecked == true)
         {
+            _jobImportError = null;
             _confirmedSetup = SetupFingerprint(_controller?.Snapshot);
             _confirmationController = _controller;
+            _confirmedWorkPosition = _controller?.Snapshot.WorkPosition;
         }
         RenderJobState();
     }
 
     private static string? SetupFingerprint(ControllerSnapshot? s) => s?.Connected == true
-        ? FormattableString.Invariant($"{s.Mode}|{s.ActiveCoordinateSystem}|{s.G54Offset?.X:R},{s.G54Offset?.Y:R},{s.G54Offset?.Z:R}") : null;
+        ? FormattableString.Invariant($"{s.Mode}|{s.ActiveCoordinateSystem}|{s.G54Offset?.X:R},{s.G54Offset?.Y:R},{s.G54Offset?.Z:R}|{s.WorkPosition?.X:R},{s.WorkPosition?.Y:R},{s.WorkPosition?.Z:R}") : null;
 
     private void RenderJobState()
     {
@@ -220,8 +228,8 @@ public partial class MainWindow
         bool active = job?.IsActive == true;
         if (_runProgram is not null && _controller?.JobProgram is { } actualProgram && !ReferenceEquals(actualProgram, _displayedRunProgram))
         {
+            if (!ReferenceEquals(_program, actualProgram)) JobViewer.SetProgram(actualProgram);
             _program = _runProgram = _displayedRunProgram = actualProgram;
-            JobViewer.SetProgram(actualProgram);
         }
         bool thisJob = _program is not null && ReferenceEquals(_program, _runProgram) && job is not null && job.State != GCodeJobState.None;
         if (WorkZeroCheck.IsChecked == true && (!ReferenceEquals(_confirmationController, _controller)
@@ -257,7 +265,8 @@ public partial class MainWindow
             string bounds = string.Create(CultureInfo.CurrentCulture, $"{(p.Max.X - p.Min.X) / unit:0.##} × {(p.Max.Y - p.Min.Y) / unit:0.##} × {(p.Max.Z - p.Min.Z) / unit:0.##} {UnitSymbol}");
             JobDetails.Text = $"Path bounds: {bounds}\nEstimated: {Duration(p.EstimatedDuration)}\nUnits: {(p.UsesInches ? "includes inches (G20)" : "millimeters (G21)")}"
                 + (p.ToolNumber is int tool ? $"\nTool: T{tool}" + (p.RequiresInitialToolSetup ? " (manual setup)" : "") : "")
-                + "\nEstimate excludes acceleration; rapid moves assume 1,000 mm/min."
+                + (p.RapidRates is null ? "\nEstimate excludes acceleration. Offline rapid estimate: 1,000 mm/min."
+                    : "\nEstimate uses controller rapid rates and excludes acceleration.")
                 + (p.RequiresStartPosition ? "\nOffline preview assumes a 0,0,0 start. Actual work position is applied before running." : "");
         }
         else JobDetails.Text = "Import a file to inspect its toolpath.";

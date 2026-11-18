@@ -10,6 +10,9 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private readonly object _gate = new();
     private readonly StringBuilder _input = new();
     private readonly Queue<string> _queuedCommands = new();
+    private readonly Queue<(double[] Target, double Feed)> _plannedMoves = new();
+    private double[]? _plannerEnd;
+    private const int PlannerCapacity = 15;
     private readonly SortedDictionary<int, double> _settings = new()
     {
         [0] = 10, [1] = 25, [10] = 1, [13] = 0, [20] = 0, [21] = 1,
@@ -93,7 +96,9 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                     if (_input.Length == 0) continue;
                     var command = Normalize(_input.ToString());
                     _input.Clear();
-                    ProcessCommand(command, lines);
+                    if (_queuedCommands.Count != 0 || MustWaitForPlanner(command))
+                        _queuedCommands.Enqueue(command);
+                    else ProcessCommand(command, lines);
                 }
                 else if (value < 0x80 && value != 0)
                 {
@@ -167,15 +172,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             StartMotion([-1, -1, -1], "Home", acknowledgeAtEnd: true);
             return;
         }
-        // A single queued block models planner backpressure: the sender receives
-        // its acknowledgement only when the preceding simulated move finishes.
-        // Real GRBL has a larger planner; both use the same send/response protocol.
-        if ((_state == "Run" || _state.StartsWith("Hold", StringComparison.Ordinal)) && !command.StartsWith('$'))
-        {
-            _queuedCommands.Enqueue(command);
-            return;
-        }
-        if (_state != "Idle")
+        if (_state != "Idle" && !(_state == "Run" && !command.StartsWith('$')))
         {
             lines.Add(_state == "Alarm" ? "error:9" : "error:8");
             return;
@@ -202,20 +199,6 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                 var desired = double.Parse(datum.Groups[axis + 2].Value, CultureInfo.InvariantCulture) * (_inches ? 25.4 : 1);
                 _g54[axis] = setFromPosition ? _machine[axis] - desired : desired;
             }
-            lines.Add("ok");
-            return;
-        }
-        var workReturn = Regex.Match(command, @"^G21G90G54G1X0Y0Z0F(\d+(?:\.\d*)?)$");
-        if (workReturn.Success)
-        {
-            var feed = double.Parse(workReturn.Groups[1].Value, CultureInfo.InvariantCulture);
-            if (!double.IsFinite(feed) || feed <= 0) { lines.Add("error:22"); return; }
-            _inches = false;
-            _incremental = false;
-            _motionMode = 1;
-            _programFeed = feed;
-            StartMotion((double[])_g54.Clone(), "Run", acknowledgeAtEnd: false);
-            _feed = feed;
             lines.Add("ok");
             return;
         }
@@ -275,6 +258,15 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             _ => true
         })) return false;
         if (values.Count(w => w.Letter == 'T') > 1) { lines.Add("error:25"); return true; }
+        var motionWord = values.FirstOrDefault(w => w.Letter == 'G' && w.Value is 0 or 1 or 2 or 3 or 80);
+        if ((motionWord.Letter == 'G' ? (int)motionWord.Value : _motionMode) is 2 or 3 &&
+            !values.Any(w => w.Letter is 'X' or 'Y'))
+        {
+            // A modal arc with only I/J/R leaves unused words; an explicit arc needs plane axes.
+            int error = values.Any(w => w.Letter == 'Z') ? 32 : motionWord.Letter == 'G' ? 26 :
+                values.Any(w => w.Letter is 'I' or 'J' or 'R') ? 36 : 0;
+            if (error != 0) { lines.Add($"error:{error}"); return true; }
+        }
         foreach (var word in values.Where(w => w.Letter == 'G'))
         {
             if (word.Value is 0 or 1 or 2 or 3 or 80) _motionMode = (int)word.Value;
@@ -295,7 +287,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         {
             var dwell = values.FirstOrDefault(w => w.Letter == 'P').Value;
             if (dwell < 0 || dwell > 86400) { lines.Add("error:2"); return true; }
-            StartMotion((double[])_machine.Clone(), "Run", acknowledgeAtEnd: true, TimeSpan.FromSeconds(dwell));
+            StartMotion((double[])_machine.Clone(), "Idle", acknowledgeAtEnd: true, TimeSpan.FromSeconds(dwell));
             return true;
         }
         var axisWords = values.Where(w => w.Letter is 'X' or 'Y' or 'Z').ToArray();
@@ -303,19 +295,35 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         {
             if (_motionMode == 80) { lines.Add("error:31"); return true; }
             if (_motionMode != 0 && _programFeed <= 0) { lines.Add("error:22"); return true; }
-            var target = (double[])_machine.Clone();
+            var origin = _plannerEnd ?? _machine;
+            var target = (double[])origin.Clone();
             foreach (var word in axisWords)
             {
                 int axis = word.Letter == 'X' ? 0 : word.Letter == 'Y' ? 1 : 2;
-                target[axis] = word.Value * scale + (_incremental ? _machine[axis] : _g54[axis]);
+                target[axis] = word.Value * scale + (_incremental ? origin[axis] : _g54[axis]);
             }
             // Simulator motion timing is deliberately shortened. Arc endpoints
             // are honored; the desktop viewer supplies the tessellated arc path.
-            StartMotion(target, "Run", acknowledgeAtEnd: false);
-            _feed = _motionMode == 0 ? 1000 : _programFeed;
+            double feed = _motionMode == 0 ? 1000 : _programFeed;
+            if (_motionCancellation is null)
+            {
+                StartMotion(target, "Run", acknowledgeAtEnd: false);
+                _feed = feed;
+            }
+            else _plannedMoves.Enqueue((target, feed));
+            _plannerEnd = target;
         }
         lines.Add("ok");
         return true;
+    }
+
+    private bool MustWaitForPlanner(string command)
+    {
+        if (_motionCancellation is null) return false;
+        if (_motionState == "Idle") return true; // G4 waits before parsing the next block.
+        if (command.StartsWith('$')) return false;
+        return _held || _plannedMoves.Count + 1 >= PlannerCapacity ||
+            command.Contains('M') || command.Contains("G4", StringComparison.Ordinal) || command.StartsWith("G10", StringComparison.Ordinal);
     }
 
     private void StartMotion(double[] target, string state, bool acknowledgeAtEnd, TimeSpan? requestedDuration = null)
@@ -362,7 +370,17 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                             _feed = 0;
                             _motionCancellation = null;
                             if (acknowledgeAtEnd) completionLines.Add("ok");
-                            if (_queuedCommands.TryDequeue(out var next)) ProcessCommand(next, completionLines);
+                            if (_plannedMoves.TryDequeue(out var nextMove))
+                            {
+                                StartMotion(nextMove.Target, "Run", acknowledgeAtEnd: false);
+                                _feed = nextMove.Feed;
+                            }
+                            else _plannerEnd = null;
+                            while (_queuedCommands.TryPeek(out var next) && !MustWaitForPlanner(next))
+                            {
+                                _queuedCommands.Dequeue();
+                                ProcessCommand(next, completionLines);
+                            }
                             break;
                         }
                     }
@@ -387,9 +405,11 @@ public sealed class SimulatedGrblTransport : IGrblTransport
 
     private void Reset(List<string> lines)
     {
-        var wasMoving = _state is "Jog" or "Run" or "Home" || _state.StartsWith("Hold", StringComparison.Ordinal);
+        var wasMoving = _state is "Jog" or "Run" or "Home" or "Hold:1";
         CancelMotion();
         _queuedCommands.Clear();
+        _plannedMoves.Clear();
+        _plannerEnd = null;
         _input.Clear();
         _inches = false;
         _incremental = false;
@@ -423,6 +443,9 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         lock (_gate)
         {
             CancelMotion();
+            _plannedMoves.Clear();
+            _queuedCommands.Clear();
+            _plannerEnd = null;
             _state = state;
         }
     }
@@ -436,6 +459,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             _open = false;
             _input.Clear();
             _queuedCommands.Clear();
+            _plannedMoves.Clear();
+            _plannerEnd = null;
         }
         Faulted?.Invoke(error ?? new IOException("Simulated serial device disconnected."));
     }
@@ -449,6 +474,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             _open = false;
             _input.Clear();
             _queuedCommands.Clear();
+            _plannedMoves.Clear();
+            _plannerEnd = null;
             CancelMotion();
             if (wasMoving) _state = "Alarm";
             motion = _motionTask;

@@ -14,13 +14,26 @@ public partial class App : Application
         // Give the renamed application its own stable taskbar identity.
         SetCurrentProcessExplicitAppUserModelID("MillBeam.Control");
         base.OnStartup(e);
+        int gpuLibraryTest = Array.IndexOf(e.Args, "--gpu-library-test");
+        if (gpuLibraryTest >= 0)
+        {
+            string folder = e.Args.ElementAtOrDefault(gpuLibraryTest + 1) ?? Path.GetTempPath();
+            Directory.CreateDirectory(folder);
+            string? failure = ToolpathGpuRenderer.LibraryFailure;
+            File.WriteAllText(Path.Combine(folder, failure is null ? "gpu-library-results.txt" : "gpu-library-error.txt"),
+                failure ?? "PASS Loaded MillBeam.ViewerGpu.dll and resolved all viewer entry points.");
+            Shutdown(failure is null ? 0 : 1);
+            return;
+        }
         var shutdownTestIndex = Array.IndexOf(e.Args, "--shutdown-test");
         var updateUiTestIndex = Array.IndexOf(e.Args, "--update-ui-test");
-        if (shutdownTestIndex >= 0 || updateUiTestIndex >= 0)
+        var enduranceTestIndex = Array.IndexOf(e.Args, "--endurance-test");
+        var fastDragTestIndex = Array.IndexOf(e.Args, "--fast-drag-test");
+        if (shutdownTestIndex >= 0 || updateUiTestIndex >= 0 || enduranceTestIndex >= 0 || fastDragTestIndex >= 0)
         {
-            int testIndex = shutdownTestIndex >= 0 ? shutdownTestIndex : updateUiTestIndex;
+            int testIndex = fastDragTestIndex >= 0 ? fastDragTestIndex : enduranceTestIndex >= 0 ? enduranceTestIndex : shutdownTestIndex >= 0 ? shutdownTestIndex : updateUiTestIndex;
             string folder = testIndex + 1 < e.Args.Length ? e.Args[testIndex + 1] : Path.GetTempPath();
-            string errorName = shutdownTestIndex >= 0 ? "shutdown-smoke-error.txt" : "update-ui-smoke-error.txt";
+            string errorName = fastDragTestIndex >= 0 ? "fast-drag-error.txt" : enduranceTestIndex >= 0 ? "endurance-error.txt" : shutdownTestIndex >= 0 ? "shutdown-smoke-error.txt" : "update-ui-smoke-error.txt";
             Directory.CreateDirectory(folder);
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             DispatcherUnhandledException += (_, args) =>
@@ -33,7 +46,9 @@ public partial class App : Application
             {
                 try
                 {
-                    if (shutdownTestIndex >= 0) await GenmitsuControl.Desktop.MainWindow.RunShutdownTestsAsync(folder);
+                    if (fastDragTestIndex >= 0) await ViewerFastDragSmokeTests.RunAsync(folder, e.Args.Skip(testIndex + 2).ToArray());
+                    else if (enduranceTestIndex >= 0) await EnduranceSmokeTests.RunAsync(folder, e.Args.Skip(testIndex + 2).ToArray());
+                    else if (shutdownTestIndex >= 0) await GenmitsuControl.Desktop.MainWindow.RunShutdownTestsAsync(folder);
                     else await UpdateWindow.RunUpdateUiTestsAsync(folder);
                     Shutdown(0);
                 }
@@ -52,7 +67,6 @@ public partial class App : Application
         };
         var window = new MainWindow();
         MainWindow = window;
-        window.Show();
         if (e.Args.Contains("--smoke-test") || e.Args.Contains("--job-ui-test") || e.Args.Contains("--performance-test"))
         {
             bool performanceTest = e.Args.Contains("--performance-test");
@@ -76,5 +90,16 @@ public partial class App : Application
                 }
             };
         }
+        else if (Environment.ProcessPath is { } executable)
+        {
+            window.Loaded += async (_, _) =>
+            {
+                var messages = await Task.Run(() => GenmitsuControl.Updates.UpdateStaging.CollectStartupMessages(executable));
+                if (messages.Count > 0 && window.IsVisible)
+                    MessageBox.Show(window, string.Join(Environment.NewLine + Environment.NewLine, messages), "MillBeam update", MessageBoxButton.OK, MessageBoxImage.Warning);
+            };
+        }
+        // Register Loaded handlers before showing the window, as layout can run synchronously.
+        window.Show();
     }
 }

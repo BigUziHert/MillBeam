@@ -89,15 +89,15 @@ internal static class Program
             Check(t.G54 == datum, "Homing changed stored G54.");
         }));
 
-        await Run("Work returns to G54 XYZ zero in millimetres without changing offsets", async () => await WithController(async (c, t) =>
+        await Run("Work returns to G54 XYZ zero in millimetres without changing offsets", async () => await WithWorkController(async (c, t) =>
         {
             var datum = t.G54;
             var settings = t.Settings.ToDictionary();
             t.Commands.Clear();
             await c.MoveToWorkZeroAsync(600.5);
             var commands = t.Commands.ToArray();
-            const string move = "G21 G90 G54 G1 X0 Y0 Z0 F600.5";
-            Sequence(commands.Where(IsMotion), move);
+            const string move = "G21 G90 G54 G1 Z5 F600.5";
+            Sequence(commands.Where(IsMotion), move, "G21 G90 G54 G1 X0 Y0 F600.5", "G21 G90 G54 G1 Z0 F600.5");
             Check(Array.IndexOf(commands, "M5") >= 0 && Array.IndexOf(commands, "M5") < Array.IndexOf(commands, move), "Work motion started before M5 acknowledgement.");
             Check(!commands.Any(IsAnyDatumWrite) && !commands.Any(IsSettingWrite), "Work return changed offsets or settings.");
             Check(t.G54 == datum && t.G92 == new AxisPosition(2, 3, 1) && t.ToolLength == 4, "Work return altered stored or temporary offsets.");
@@ -107,7 +107,7 @@ internal static class Program
             Position(c.Snapshot.MachinePosition, 14, 27, 8);
         }, setup: t => { t.ActiveWcs = "G55"; t.ParserInches = true; t.Settings[13] = 1; t.G92 = new(2, 3, 1); t.ToolLength = 4; }));
 
-        await Run("Work feed validation rejects invalid values before any command", async () => await WithController(async (c, t) =>
+        await Run("Work feed validation rejects invalid values before any command", async () => await WithWorkController(async (c, t) =>
         {
             t.Commands.Clear();
             foreach (var feed in new[] { 0, -1, double.NaN, double.PositiveInfinity, 10000.1, 0.00001 })
@@ -115,7 +115,7 @@ internal static class Program
             Check(t.Commands.IsEmpty, "Invalid feed transmitted a controller command.");
         }));
 
-        await Run("Work return requires connected fresh Idle before starting motion", async () => await WithController(async (c, t) =>
+        await Run("Work return requires connected fresh Idle before starting motion", async () => await WithWorkController(async (c, t) =>
         {
             t.State = "Run";
             t.SendStatus();
@@ -128,7 +128,7 @@ internal static class Program
             Check(t.Commands.IsEmpty, "Disconnected Work return transmitted commands.");
         }));
 
-        await Run("Work early acknowledgement remains busy until fresh zero and Idle", async () => await WithController(async (c, t) =>
+        await Run("Work early acknowledgement remains busy until fresh zero and Idle", async () => await WithWorkController(async (c, t) =>
         {
             t.HoldWorkMove = true;
             t.OmitWcoAfterWorkForQueries = 3;
@@ -145,14 +145,14 @@ internal static class Program
             Position(c.Snapshot.WorkPosition, 0, 0, 0);
         }));
 
-        await Run("Rejected M5 or work motion is not replayed and is reported incomplete", async () => await WithController(async (c, t) =>
+        await Run("Rejected M5 or work motion is not replayed and is reported incomplete", async () => await WithWorkController(async (c, t) =>
         {
             t.Commands.Clear();
             t.FailNextCommand = "M5";
             await MustFail(() => c.MoveToWorkZeroAsync(500));
             Check(!t.Commands.Any(IsMotion), "Work motion continued after rejected M5.");
             t.Commands.Clear();
-            t.FailNextCommand = "G21 G90 G54 G1 X0 Y0 Z0 F500";
+            t.FailNextCommand = "G21 G90 G54 G1 X0 Y0 F500";
             await MustFail(() => c.MoveToWorkZeroAsync(500));
             Check(t.Commands.Count(IsMotion) == 1, "Rejected work motion was replayed.");
             Check(c.Snapshot.Message.Contains("incomplete", StringComparison.OrdinalIgnoreCase), "Work failure was hidden.");
@@ -160,7 +160,7 @@ internal static class Program
             Position(c.Snapshot.MachinePosition, 50, 60, 10);
         }));
 
-        await Run("Idle away from zero cannot report successful Work completion", async () => await WithController(async (c, t) =>
+        await Run("Idle away from zero cannot report successful Work completion", async () => await WithWorkController(async (c, t) =>
         {
             t.IgnoreWorkMove = true;
             await MustFail(() => c.MoveToWorkZeroAsync(500));
@@ -168,7 +168,7 @@ internal static class Program
             Position(c.Snapshot.WorkPosition, 38, 36, 7);
         }));
 
-        await Run("Software stop interrupts acknowledged Work motion without replay", async () => await WithController(async (c, t) =>
+        await Run("Software stop interrupts acknowledged Work motion without replay", async () => await WithWorkController(async (c, t) =>
         {
             t.HoldWorkMove = true;
             t.Commands.Clear();
@@ -182,7 +182,7 @@ internal static class Program
             Check(t.Commands.Count(IsMotion) == 1 && t.Machine == original, "Stopped Work motion was replayed or completed.");
         }));
 
-        await Run("Disconnect interrupts acknowledged Work motion and releases transport", async () => await WithController(async (c, t) =>
+        await Run("Disconnect interrupts acknowledged Work motion and releases transport", async () => await WithWorkController(async (c, t) =>
         {
             t.HoldWorkMove = true;
             t.Commands.Clear();
@@ -194,7 +194,7 @@ internal static class Program
             Check(t.Commands.Count(IsMotion) == 1, "Disconnected Work motion was replayed.");
         }));
 
-        await Run("Missing status interrupts acknowledged Work motion without replay", async () => await WithController(async (c, t) =>
+        await Run("Missing status interrupts acknowledged Work motion without replay", async () => await WithWorkController(async (c, t) =>
         {
             t.HoldWorkMove = true;
             t.Commands.Clear();
@@ -1055,6 +1055,14 @@ internal static class Program
         Check(feed.Length == 1 && Math.Abs(feed[0].Value - expectedFeed) < 1e-9, $"Incorrect coordinated feed: {command}");
         Check(words.All(w => w.Letter is 'G' or 'X' or 'Y' or 'Z' or 'F'), $"Unexpected jog words: {command}");
     }
+
+    private static Task WithWorkController(Func<GrblController, FakeTransport, Task> test, Action<FakeTransport>? setup = null) =>
+        WithController(test, t =>
+        {
+            // This fixture uses a positive power-on machine position without homing.
+            t.Settings[20] = t.Settings[22] = 0;
+            setup?.Invoke(t);
+        });
 
     private static async Task WithController(Func<GrblController, FakeTransport, Task> test, Action<FakeTransport>? setup = null, TimeSpan? commandTimeout = null)
     {

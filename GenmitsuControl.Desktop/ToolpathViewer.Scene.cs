@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
+using System.Windows.Threading;
 using GenmitsuControl.Core;
 
 namespace GenmitsuControl.Desktop;
@@ -17,21 +19,56 @@ internal readonly record struct ToolpathCamera(Vector3D Center, Vector3D Right, 
     }
 }
 
-internal readonly record struct ToolpathGridLine(Point Start, Point End, bool IsAxis);
+internal readonly record struct ToolpathGridLine(Point Start, Point End, bool IsAxis, int OpacityLevel);
 
 public sealed partial class ToolpathViewer
 {
     private ToolpathCamera? _pathCamera;
     private ToolpathCamera _displayedCamera;
-    private IReadOnlyList<ToolpathGridLine> _displayedGridLines = Array.Empty<ToolpathGridLine>();
-    private (ToolpathCamera Camera, double Width, double Height, double Floor, bool Inches)? _gridCacheKey;
+    private IReadOnlyList<ToolpathGridLine>? _displayedGridLines;
+    private (ToolpathCamera Camera, double Width, double Height, double Floor, bool Inches, double ScaleX, double ScaleY, Point PixelOffset)? _gridCacheKey;
+    private DrawingGroup? _gridDrawing;
+    private static readonly Brush[] GridBrushes = Enumerable.Range(0, 17).Select(level =>
+    {
+        var brush = new SolidColorBrush(GridColor(level));
+        brush.Freeze();
+        return (Brush)brush;
+    }).ToArray();
+    private GridFamily[] _gridFamilies = [];
+    private readonly record struct GridFamily(Vector Normal, double AxisDistance, double Period, int Slots, int Fine, int Coarse, int Blend)
+    {
+        internal double Phase => Math.IEEERemainder(AxisDistance, Period);
+        internal double Step => Period / Slots;
+        internal (int First, int Last) Range(double width, double height)
+        {
+            double min = Math.Min(0, Normal.X * width) + Math.Min(0, Normal.Y * height);
+            double max = Math.Max(0, Normal.X * width) + Math.Max(0, Normal.Y * height);
+            return ((int)Math.Ceiling((min - Phase) / Step - 1e-9), (int)Math.Floor((max - Phase) / Step + 1e-9));
+        }
+        internal int Opacity(int slot)
+        {
+            bool fine = slot % Fine == 0, coarse = slot % Coarse == 0;
+            return fine && coarse ? 16 : fine ? 16 - Blend : coarse ? Blend : 0;
+        }
+    }
+
     private bool _pointerOrbitActive;
     private bool _orbitFocusPending;
-    private double _pendingOrbitHorizontal;
-    private double _pendingOrbitPitch;
+    private ToolpathRenderWorker? _focusWorker;
+    private Task _focusTask = Task.CompletedTask;
+    private Point _orbitTrackballCenter;
+    private Point _orbitDragPosition;
+    private double _orbitDragWidth;
+    private double _orbitDragHeight;
+    private CancellationTokenSource? _orbitFocusCancellation;
+
 
     internal AxisPosition OrbitCenter => _center;
     internal bool OrbitFocusPending => _orbitFocusPending;
+    internal long CompletedOrbitFocusQueries { get; private set; }
+    internal double LastOrbitFocusWorkerMilliseconds { get; private set; } = -1;
+    internal double LastOrbitFocusDispatchQueueMilliseconds { get; private set; } = -1;
+    internal double LastOrbitFocusTotalMilliseconds { get; private set; } = -1;
 
     private ToolpathCamera CurrentCamera() => new(new Vector3D(_center.X, _center.Y, _center.Z),
         _cameraRight, _cameraUp, _scale, _pan.X, _pan.Y, ActualWidth, ActualHeight);
@@ -39,7 +76,29 @@ public sealed partial class ToolpathViewer
     internal ToolpathCamera GetDisplayedCamera() => _displayedCamera;
     internal ToolpathCamera? GetPublishedPathCamera() => _pathCamera;
     internal Point ProjectDisplayedPoint(AxisPosition position) => _displayedCamera.Project(position);
-    internal IReadOnlyList<ToolpathGridLine> GetDisplayedGridLines() => _displayedGridLines;
+    internal IReadOnlyList<ToolpathGridLine> GetDisplayedGridLines()
+    {
+        if (_displayedGridLines is not null) return _displayedGridLines;
+        var lines = new List<ToolpathGridLine>();
+        if (_gridCacheKey is { } key)
+        {
+            foreach (var family in _gridFamilies)
+            {
+                var n = family.Normal;
+                var (first, last) = family.Range(key.Width, key.Height);
+                for (int i = first; i <= last; ++i)
+                {
+                    int opacity = family.Opacity(i);
+                    if (opacity == 0) continue;
+                    double distance = family.Phase + i * family.Step;
+                    bool axis = Math.Abs(distance - family.AxisDistance) < 1e-6;
+                    if (ClipGridLine((Point)(n * distance), new Vector(-n.Y, n.X), key.Width, key.Height, out var start, out var end))
+                        lines.Add(new(start, end, axis, opacity));
+                }
+            }
+        }
+        return _displayedGridLines = lines;
+    }
 
     internal void PanInteractive(double horizontalPixels, double verticalPixels)
     {
@@ -53,23 +112,34 @@ public sealed partial class ToolpathViewer
         if (!double.IsFinite(factor) || factor <= 0) return;
         var cursor = anchor ?? new Point(ActualWidth / 2, ActualHeight / 2);
         if (!double.IsFinite(cursor.X) || !double.IsFinite(cursor.Y) || ActualWidth < 1 || ActualHeight < 1) return;
-        RecenterOnViewport();
-        // Resolve the desired scale for every wheel event, even when the last
-        // event's image is still rendering. Use the clamped change at zoom limits.
+        double zoom = _zoom * factor;
+        if (!AllowedZoom(zoom) || zoom == _zoom) return;
         UpdateScale();
         double oldScale = _scale;
-        double zoom = Math.Clamp(_zoom * factor, 0.12, 25);
-        if (zoom == _zoom) return;
+        bool holdingPivot = _pointerOrbitActive || _orbitFocusPending;
+        if (!holdingPivot) RecenterOnViewport();
         MarkInteractiveRender();
         _zoom = zoom;
         UpdateScale();
-        // Translate within the camera plane so the entire viewing ray beneath
-        // the cursor keeps its screen position, at any depth or orientation.
-        var offset = (_cameraRight * (cursor.X - ActualWidth / 2)
-            - _cameraUp * (cursor.Y - ActualHeight / 2)) * (1 / oldScale - 1 / _scale);
-        _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
+        var viewportCenter = new Point(ActualWidth / 2, ActualHeight / 2);
+        var anchorOffset = cursor - viewportCenter;
+        if (holdingPivot)
+        {
+            // Keep the same world pivot and zoom around the cursor by translating
+            // its screen projection. The depth query, if any, still refers to the grab.
+            _pan = anchorOffset + (_pan - anchorOffset) * (_scale / oldScale);
+            if (!_cubeDragging) _orbitTrackballCenter = viewportCenter + _pan;
+        }
+        else
+        {
+            var offset = (_cameraRight * anchorOffset.X - _cameraUp * anchorOffset.Y) * (1 / oldScale - 1 / _scale);
+            _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
+        }
         InvalidateGeometry();
     }
+
+    // Practical bounds relative to the job fit; an overshooting event leaves its anchor intact.
+    private static bool AllowedZoom(double zoom) => zoom is >= .000005 and <= 10000;
 
     private void RecenterOnViewport()
     {
@@ -83,22 +153,43 @@ public sealed partial class ToolpathViewer
         _pan = default;
     }
 
-    internal void BeginPointerOrbit()
+    internal void BeginPointerOrbit(Point? start = null)
     {
         if (_pointerOrbitActive) return;
         _pointerOrbitActive = true;
-        if (_orbitFocusPending) return;
+        _orbitDragWidth = ActualWidth;
+        _orbitDragHeight = ActualHeight;
+        var viewportCenter = new Point(ActualWidth / 2, ActualHeight / 2);
+        _orbitDragPosition = start ?? viewportCenter;
+        _orbitTrackballCenter = _cubeDragging ? ProjectCube(default) : viewportCenter;
+        if (_orbitFocusPending)
+        {
+            if (!_cubeDragging) _orbitTrackballCenter = viewportCenter + _pan;
+            return;
+        }
         RecenterOnViewport();
         UpdateScale();
-        if (_program is not { HasMotion: true } || TryResolveOrbitFocus()) return;
-
-        // A pan/zoom may still be rendering. Pick from that desired view before
-        // rotating it, rather than using the old frame's unrelated center depth.
-        // Input remains responsive; only camera deltas wait for this one frame.
-        _orbitFocusPending = true;
-        _pendingOrbitHorizontal = 0;
-        _pendingOrbitPitch = _orbitPitch;
-        InvalidateGeometry();
+        if (_program is not { HasMotion: true } program) return;
+        var camera = CurrentCamera();
+        var midpoint = new AxisPosition((program.Min.X + program.Max.X) / 2,
+            (program.Min.Y + program.Max.Y) / 2, (program.Min.Z + program.Max.Z) / 2);
+        var projected = camera.Project(midpoint);
+        var span = new Vector3D(program.Max.X - program.Min.X, program.Max.Y - program.Min.Y, program.Max.Z - program.Min.Z);
+        double Extent(Vector3D axis) => _scale * (Math.Abs(axis.X) * span.X + Math.Abs(axis.Y) * span.Y + Math.Abs(axis.Z) * span.Z);
+        double width = Extent(camera.Right), height = Extent(camera.Up);
+        var bounds = new Rect(projected.X - width / 2, projected.Y - height / 2, width, height);
+        // Approximate the fitted-view pivot switch measured in Fusion. A completely
+        // offscreen job still rotates around the model rather than empty viewport space.
+        if (!bounds.IntersectsWith(new Rect(RenderSize)) ||
+            (bounds.Left >= -.18 * width && bounds.Right <= ActualWidth + .18 * width
+            && bounds.Top >= -.18 * height && bounds.Bottom <= ActualHeight + .18 * height))
+        {
+            _center = midpoint;
+            _pan = projected - viewportCenter;
+            if (!_cubeDragging) _orbitTrackballCenter = projected;
+            return;
+        }
+        if (!TryResolveOrbitFocus()) RequestOrbitFocus();
     }
 
     internal void EndPointerOrbit()
@@ -109,16 +200,26 @@ public sealed partial class ToolpathViewer
 
     private void ResetPointerOrbit()
     {
+        _orbitFocusCancellation?.Cancel();
+        _orbitFocusCancellation?.Dispose();
+        _orbitFocusCancellation = null;
         _pointerOrbitActive = false;
         _orbitFocusPending = false;
-        _pendingOrbitHorizontal = 0;
     }
 
     private bool TryResolveOrbitFocus()
     {
+        if (_gpuDisplaying) return false;
         if (_pathCamera is not { } published || _pathFrame is not { } frame) return false;
         UpdateScale();
         var current = CurrentCamera();
+        if (!SameProjection(current, published)) return false;
+        ApplyOrbitFocus(frame.CenterFocus, current);
+        return true;
+    }
+
+    private static bool SameProjection(ToolpathCamera current, ToolpathCamera published)
+    {
         // Compare projections, not center/pan fields: folding pan into the center
         // and moving the center along its depth ray both preserve the image.
         var anchor = new AxisPosition(published.Center.X, published.Center.Y, published.Center.Z);
@@ -126,95 +227,221 @@ public sealed partial class ToolpathViewer
             || Math.Abs(current.Scale - published.Scale) > 1e-10
             || current.Width != published.Width || current.Height != published.Height
             || (current.Project(anchor) - published.Project(anchor)).Length > 1e-6) return false;
-        if (frame.CenterFocus is { } focus)
+        return true;
+    }
+
+    private void ApplyOrbitFocus(Vector3D? position, ToolpathCamera source)
+    {
+        if (position is { } focus)
         {
-            var offset = _cameraDirection * Vector3D.DotProduct(focus - current.Center, _cameraDirection);
+            var direction = Vector3D.CrossProduct(source.Right, source.Up);
+            var offset = direction * Vector3D.DotProduct(focus - source.Center, direction);
             _center = new AxisPosition(_center.X + offset.X, _center.Y + offset.Y, _center.Z + offset.Z);
         }
         // Empty space deliberately keeps the existing depth. Neither case changes
         // projection, and later drag frames must not choose a different pivot.
-        return true;
     }
 
-    private void ResolvePendingOrbitFocus()
+    private void RequestOrbitFocus()
     {
-        if (!_orbitFocusPending || !TryResolveOrbitFocus()) return;
-        double horizontal = _pendingOrbitHorizontal, vertical = _pendingOrbitPitch - _orbitPitch;
-        _orbitFocusPending = false;
-        _pendingOrbitHorizontal = 0;
-        if (horizontal != 0 || vertical != 0) OrbitCamera(horizontal, vertical);
+        var camera = CurrentCamera();
+        _orbitFocusPending = true;
+        var cancellation = new CancellationTokenSource();
+        _orbitFocusCancellation = cancellation;
+        // Rendering and picking have independent queues so neither can cancel the
+        // other's pending work. GPU-prepared geometry already includes the pick index.
+        _focusWorker ??= new ToolpathRenderWorker();
+        if (_gpuRenderer is { } renderer) _focusWorker.SetPreparedFocusIndex(renderer.FocusIndex);
+        var request = new ToolpathRenderWorker.Request(_program!, camera.Center, camera.Right, camera.Up,
+            camera.Scale, camera.PanX, camera.PanY, camera.Width, camera.Height, _interactiveRender,
+            _programRenderCancellation.Token, cancellation.Token);
+        _renderError = null;
+        // Capture renderer eligibility on the UI thread. Only the measured GPU
+        // cut-only route changes priority; CPU travel and precision fallbacks keep
+        // their existing dispatch behavior.
+        var completionPriority = GetOrbitFocusCompletionPriority(camera);
+        _focusTask = ResolveOrbitFocusAsync(_focusWorker, request, camera, cancellation, completionPriority);
+    }
+
+    private DispatcherPriority GetOrbitFocusCompletionPriority(ToolpathCamera camera) =>
+        !UseLegacyInteractionScheduling && !ForceCpuRendering && !_gpuUnavailable
+        && _gpuRenderer is { Rapids.Length: 0 } renderer
+        && renderer.ProjectionError(camera) is >= 0 and <= 0.05
+            ? DispatcherPriority.Input : DispatcherPriority.Background;
+
+    private async Task ResolveOrbitFocusAsync(ToolpathRenderWorker worker, ToolpathRenderWorker.Request request,
+        ToolpathCamera camera, CancellationTokenSource cancellation, DispatcherPriority completionPriority)
+    {
+        bool IsCurrent() => !_renderSuspended && _orbitFocusPending
+            && ReferenceEquals(cancellation, _orbitFocusCancellation)
+            && !request.Cancellation.IsCancellationRequested && !request.ProgramCancellation.IsCancellationRequested
+            && ReferenceEquals(request.Program, _program);
+        try
+        {
+            long focusStarted = Stopwatch.GetTimestamp();
+            var focus = await worker.FocusAsync(request).ConfigureAwait(false);
+            long focusCompleted = Stopwatch.GetTimestamp();
+            double workerMilliseconds = Stopwatch.GetElapsedTime(focusStarted, focusCompleted).TotalMilliseconds;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                long focusDispatched = Stopwatch.GetTimestamp();
+                if (!IsCurrent()) return;
+                // Report only a query accepted for the current camera. Worker timing includes
+                // enqueue, index/query work and its continuation; dispatch timing isolates the
+                // subsequent UI queue wait. Neither includes GPU rendering or presentation.
+                LastOrbitFocusWorkerMilliseconds = workerMilliseconds;
+                LastOrbitFocusDispatchQueueMilliseconds = Stopwatch.GetElapsedTime(focusCompleted, focusDispatched).TotalMilliseconds;
+                LastOrbitFocusTotalMilliseconds = Stopwatch.GetElapsedTime(focusStarted, focusDispatched).TotalMilliseconds;
+                CompletedOrbitFocusQueries++;
+                ApplyOrbitFocus(focus.Position, camera);
+                _orbitFocusPending = false;
+                _orbitFocusCancellation = null;
+                cancellation.Dispose();
+                InvalidateGeometry();
+            }, completionPriority);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!IsCurrent()) return;
+                // A failed pick can keep its initial depth while rendering continues.
+                Trace.WriteLine("Preview focus failed: " + error.Message);
+                _orbitFocusPending = false;
+                _orbitFocusCancellation = null;
+                cancellation.Dispose();
+                InvalidateVisual();
+            }, DispatcherPriority.Background);
+        }
     }
 
     private void DrawGrid(DrawingContext dc, ToolpathCamera camera)
     {
         double floor = _program is { HasMotion: true } program ? Math.Min(0, program.Min.Z) : 0;
-        var key = (camera, ActualWidth, ActualHeight, floor, DisplayInches);
-        if (_gridCacheKey != key)
+        var dpi = GetViewerDeviceScale(out var origin);
+        var key = (camera, ActualWidth, ActualHeight, floor, DisplayInches, dpi.DpiScaleX, dpi.DpiScaleY,
+            new Point(origin.X - Math.Floor(origin.X), origin.Y - Math.Floor(origin.Y)));
+        if (_gridCacheKey == key)
         {
-            _displayedGridLines = BuildGrid(camera, ActualWidth, ActualHeight, floor, DisplayInches);
-            _gridCacheKey = key;
+            dc.DrawDrawing(_gridDrawing);
+            return;
         }
-        foreach (var line in _displayedGridLines)
-            dc.DrawLine(line.IsAxis ? ZeroGridPen : GridPen, line.Start, line.End);
+        _gridFamilies = ProjectGrid(camera, ActualWidth, ActualHeight, floor, DisplayInches);
+        _displayedGridLines = null;
+        var drawing = new DrawingGroup();
+        var bounds = new Rect(RenderSize);
+        double thickness = 1 / Math.Min(dpi.DpiScaleX, dpi.DpiScaleY);
+        using (var context = drawing.Open())
+        {
+            foreach (var family in _gridFamilies)
+            {
+                bool vertical = Math.Abs(family.Normal.Y) < 1e-12;
+                bool horizontal = Math.Abs(family.Normal.X) < 1e-12;
+                if (!vertical && !horizontal)
+                {
+                    context.DrawRectangle(GridBrush(family, thickness), null, bounds);
+                    continue;
+                }
+                // A periodic gradient can soften cardinal lines when their
+                // fractional spacing changes. Device-aligned rectangles keep
+                // the original single-pixel strokes in top and side views.
+                var (first, last) = family.Range(bounds.Width, bounds.Height);
+                double deviceScale = vertical ? dpi.DpiScaleX : dpi.DpiScaleY;
+                double offset = vertical ? origin.X : origin.Y;
+                double sign = vertical ? family.Normal.X : family.Normal.Y;
+                for (int i = first; i <= last; i++)
+                {
+                    int opacity = family.Opacity(i);
+                    double distance = family.Phase + i * family.Step;
+                    if (opacity == 0 || Math.Abs(distance - family.AxisDistance) < 1e-6) continue;
+                    double center = (Math.Floor(sign * distance * deviceScale + offset) + .5 - offset) / deviceScale;
+                    var rectangle = vertical ? new Rect(center - thickness / 2, 0, thickness, bounds.Height)
+                        : new Rect(0, center - thickness / 2, bounds.Width, thickness);
+                    context.DrawRectangle(GridBrushes[opacity], null, rectangle);
+                }
+            }
+            foreach (var family in _gridFamilies)
+            {
+                var n = family.Normal;
+                if (!ClipGridLine((Point)(n * family.AxisDistance), new Vector(-n.Y, n.X), bounds.Width, bounds.Height,
+                    out var start, out var end)) continue;
+                if (Math.Abs(start.X - end.X) < 1e-8)
+                    start.X = end.X = (Math.Floor(start.X * dpi.DpiScaleX + origin.X) + .5 - origin.X) / dpi.DpiScaleX;
+                if (Math.Abs(start.Y - end.Y) < 1e-8)
+                    start.Y = end.Y = (Math.Floor(start.Y * dpi.DpiScaleY + origin.Y) + .5 - origin.Y) / dpi.DpiScaleY;
+                context.DrawLine(Pen("#9AB9CE", thickness), start, end);
+            }
+        }
+        drawing.Freeze();
+        _gridDrawing = drawing;
+        _gridCacheKey = key;
+        dc.DrawDrawing(drawing);
     }
 
-    /// <summary>
-    /// Clip infinite, world-anchored grid lines to the viewport. Spacing adapts to
-    /// projected density, so large pans, zooms and shallow views remain bounded.
-    /// Front/side views use a vertical coordinate plane when XY becomes edge-on.
-    /// </summary>
-    private static IReadOnlyList<ToolpathGridLine> BuildGrid(ToolpathCamera camera,
-        double width, double height, double floor, bool inches)
+    // Each repeating gradient contains a full common period of both world-space
+    // spacings. Changing the camera updates two fills, independent of line count.
+    private static LinearGradientBrush GridBrush(GridFamily family, double thickness)
     {
-        var lines = new List<ToolpathGridLine>();
-        if (width <= 0 || height <= 0 || camera.Scale <= 0) return lines;
+        var n = family.Normal;
+        var start = (Point)(n * family.Phase);
+        var brush = new LinearGradientBrush
+        {
+            MappingMode = BrushMappingMode.Absolute, SpreadMethod = GradientSpreadMethod.Repeat,
+            StartPoint = start, EndPoint = start + n * family.Period
+        };
+        double radius = thickness / family.Period;
+        for (int i = 0; i <= family.Slots; i++)
+        {
+            int opacity = family.Opacity(i);
+            if (opacity == 0) continue;
+            double offset = (double)i / family.Slots;
+            if (i > 0) brush.GradientStops.Add(new(GridColor(0), offset - radius));
+            brush.GradientStops.Add(new(GridColor(opacity), offset));
+            if (i < family.Slots) brush.GradientStops.Add(new(GridColor(0), offset + radius));
+        }
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Color GridColor(int level) => Color.FromArgb((byte)(255 * level / 16), 191, 210, 224);
+
+    private static GridFamily[] ProjectGrid(ToolpathCamera camera, double width, double height, double floor, bool inches)
+    {
+        if (width <= 0 || height <= 0 || camera.Scale <= 0) return [];
         var direction = Vector3D.CrossProduct(camera.Right, camera.Up);
         Vector3D u = new(1, 0, 0), v = new(0, 1, 0);
         var origin = new AxisPosition(0, 0, floor);
-        if (Math.Abs(direction.Z) < 0.15)
+        if (Math.Abs(direction.Z) < .15)
         {
             origin = new AxisPosition(0, 0, 0);
             v = new Vector3D(0, 0, 1);
             if (Math.Abs(direction.X) > Math.Abs(direction.Y)) u = new Vector3D(0, 1, 0);
         }
-
-        var anchor = camera.Project(origin);
+        var anchor = (Vector)camera.Project(origin);
         Vector ScreenVector(Vector3D vector) => new(Vector3D.DotProduct(vector, camera.Right) * camera.Scale,
             -Vector3D.DotProduct(vector, camera.Up) * camera.Scale);
         var a = ScreenVector(u);
         var b = ScreenVector(v);
-        double determinant = Vector.CrossProduct(a, b);
-        if (!double.IsFinite(determinant) || Math.Abs(determinant) < 1e-24) return lines;
-        var corners = new[] { new Point(0, 0), new Point(width, 0), new Point(width, height), new Point(0, height) };
-        double minU = double.PositiveInfinity, maxU = double.NegativeInfinity;
-        double minV = double.PositiveInfinity, maxV = double.NegativeInfinity;
-        foreach (var corner in corners)
-        {
-            var delta = corner - anchor;
-            double x = Vector.CrossProduct(delta, b) / determinant;
-            double y = Vector.CrossProduct(a, delta) / determinant;
-            minU = Math.Min(minU, x); maxU = Math.Max(maxU, x);
-            minV = Math.Min(minV, y); maxV = Math.Max(maxV, y);
-        }
+        double determinant = Math.Abs(Vector.CrossProduct(a, b));
+        if (!double.IsFinite(determinant) || determinant < 1e-24) return [];
         double units = inches ? 25.4 : 1;
-        double stepU = NiceStep(40 * b.Length / Math.Abs(determinant) / units) * units;
-        double stepV = NiceStep(40 * a.Length / Math.Abs(determinant) / units) * units;
-        AddFamily(minU, maxU, stepU, a, b);
-        AddFamily(minV, maxV, stepV, b, a);
-        return lines;
+        double spacing = Math.Max(40, Math.Sqrt(width * width + height * height) / 85);
+        return [MakeFamily(a), MakeFamily(b)];
 
-        void AddFamily(double min, double max, double step, Vector offset, Vector along)
+        GridFamily MakeFamily(Vector along)
         {
-            double first = Math.Ceiling(min / step - 1e-10);
-            double last = Math.Floor(max / step + 1e-10);
-            // The projected spacing normally gives fewer than 100 lines; cap work
-            // defensively even if a future camera or enormous window is unusual.
-            for (int i = 0; i < 256 && first + i <= last; i++)
-            {
-                double coordinate = (first + i) * step;
-                if (ClipGridLine(anchor + offset * coordinate, along, width, height, out var start, out var end))
-                    lines.Add(new ToolpathGridLine(start, end, Math.Abs(coordinate) < step * 0.01));
-            }
+            var normal = new Vector(-along.Y, along.X) / along.Length;
+            double separation = determinant / along.Length;
+            double ideal = spacing / separation;
+            double decade = units * Math.Pow(10, Math.Floor(Math.Log10(ideal / units)));
+            double fraction = ideal / decade;
+            int fine = fraction < 2 ? 1 : fraction < 5 ? 2 : 5;
+            int coarse = fraction < 2 ? 2 : fraction < 5 ? 5 : 10;
+            int common = fraction < 2 ? 2 : 10;
+            int blend = Math.Clamp((int)Math.Round(16 * Math.Log(fraction / fine) / Math.Log((double)coarse / fine)), 0, 16);
+            return new(normal, Vector.Multiply(anchor, normal), common * decade * separation, common, fine, coarse, blend);
         }
     }
 

@@ -28,6 +28,17 @@ public partial class MainWindow
         }
         Check(_controller is null, "performance tests begin without a connected controller");
         foreach (var check in ToolpathRenderWorker.ValidateRendering()) Check(true, check);
+        foreach (var check in await ToolpathRenderWorker.ValidateParallelRapidPreparationAsync()) Check(true, check);
+        foreach (var check in await ToolpathRenderWorker.ValidateRapidBufferAllocationAsync()) Check(true, check);
+        foreach (var check in ToolpathRenderWorker.ValidateRowBandRasterization()) Check(true, check);
+        foreach (var check in await ToolpathRenderWorker.ValidateFocusQueriesAsync()) Check(true, check);
+        foreach (var check in await ToolpathRenderWorker.ValidateFocusIndexAsync()) Check(true, check);
+        foreach (var check in await ToolpathViewer.ValidateFocusSchedulingAsync()) Check(true, check);
+        foreach (var check in await ToolpathViewer.ValidateGpuRenderingAsync()) Check(true, check);
+        foreach (var check in await ToolpathViewer.ValidateAdaptiveGpuRapidRasterAsync()) Check(true, check);
+        foreach (var check in await ToolpathViewer.ValidateRetainedGpuRapidsAsync()) Check(true, check);
+        foreach (var check in await ToolpathViewer.ValidateInteractionSchedulingAsync()) Check(true, check);
+        foreach (var check in await ToolpathViewer.ValidatePolarOrbitAsync()) Check(true, check);
 
         // Cancel while a read is still pending: its later completion must not publish a file.
         var read = new TaskCompletionSource<(string, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -88,6 +99,9 @@ public partial class MainWindow
         try
         {
             foreach (var check in viewer.ValidateCameraOrbit()) Check(true, check);
+            foreach (var check in ToolpathViewer.ValidateGridPixels()) Check(true, check);
+            foreach (var check in ToolpathViewer.ValidateTextDrawingCache()) Check(true, check);
+            foreach (var check in ToolpathViewer.ValidateCubeDrawingCache()) Check(true, check);
             foreach (var file in files)
                 await Measure(Path.GetFileName(file), () => File.ReadAllTextAsync(file), null);
             const int moves = 2_000_000;
@@ -148,9 +162,14 @@ public partial class MainWindow
             // input renderer can look fast in single-view tests yet never publish mid-drag.
             viewer.OrbitInteractive(.012, .003); Capture();
             long canceledDrag = viewer.RequestedRenderVersion;
+            long canceledView = viewer.DesiredViewVersion;
             viewer.EndInteractiveRender();
             viewer.OrbitInteractive(.012, .003); Capture();
-            Check(viewer.RequestedRenderVersion > canceledDrag,
+            // GPU requests coalesce until the next composition tick. The new camera
+            // must be pending now, and the loop below must publish during the drag.
+            Check(viewer.UsesGpuRendering
+                    ? viewer.RenderPending && viewer.DesiredViewVersion > canceledView
+                    : viewer.RequestedRenderVersion > canceledDrag,
                 name + ": an immediate second drag replaces canceled interactive work without waiting for idle");
             long beforeDrag = viewer.PublishedRenderVersion;
             var dragFrames = new HashSet<long>();
@@ -232,22 +251,24 @@ public partial class MainWindow
                 viewer.SetView("ISO"); Capture();
                 await viewer.WaitForRenderAsync(); Capture();
                 var normalZoomDirection = viewer.CameraDirection;
-                double normalHeading = viewer.OrbitHeading, normalPitch = viewer.OrbitPitch;
+                var expectedOrbit = ToolpathViewer.CenteredOrbitForChecks(viewer, 4, 2);
                 viewer.OrbitPointer(4, 2);
+                await ResolvePointerFocus();
                 double normalZoomAngle = Vector3D.AngleBetween(normalZoomDirection, viewer.CameraDirection);
-                Check(Math.Abs(viewer.OrbitHeading - normalHeading + .01125) < 1e-12
-                    && Math.Abs(viewer.OrbitPitch - normalPitch - .005625) < 1e-12,
-                    name + ": pointer orbit uses the 25-percent-faster 0.0028125-radian-per-pixel base gain");
+                Check(ToolpathViewer.MatchesOrbitForChecks(viewer, expectedOrbit),
+                    name + ": centered pointer motion follows the viewport-sized trackball in world space");
                 viewer.EndPointerOrbit();
                 viewer.SetView("ISO"); viewer.ZoomInteractive(25);
                 viewer.EndInteractiveRender(); Capture();
                 await viewer.WaitForRenderAsync(); Capture();
                 var closeZoomDirection = viewer.CameraDirection;
                 viewer.OrbitPointer(4, 2);
+                await ResolvePointerFocus();
                 double closeZoomAngle = Vector3D.AngleBetween(closeZoomDirection, viewer.CameraDirection);
                 viewer.EndPointerOrbit();
-                Check(closeZoomAngle > 0 && closeZoomAngle < normalZoomAngle / 2,
-                    name + ": the same small pointer motion is slower and more controllable at maximum zoom");
+                Check(closeZoomAngle > 0 && Math.Abs(closeZoomAngle - normalZoomAngle) < 1e-8
+                    && ToolpathViewer.MatchesOrbitForChecks(viewer, expectedOrbit),
+                    name + ": the same pointer drag produces the same camera orientation at normal and maximum zoom");
                 await ValidateCloseOrbit("ISO", 24, .7);
                 await ValidateCloseOrbit("TOP", 24, -.7);
                 await ValidateGeometryOrbitFocus();
@@ -360,6 +381,7 @@ public partial class MainWindow
                 }
                 var originalCamera = viewer.GetDisplayedCamera();
                 viewer.BeginPointerOrbit();
+                await ResolvePointerFocus();
                 var originalFocus = viewer.OrbitCenter;
                 var originalDirection = viewer.CameraDirection;
                 var originalUp = viewer.CameraUp;
@@ -391,7 +413,7 @@ public partial class MainWindow
                 Check((viewer.CameraDirection - originalDirection).Length < 1e-9
                     && (viewer.CameraUp - originalUp).Length < 1e-9
                     && Math.Abs(viewer.ZoomFactor - 25) < 1e-9,
-                    name + ": close " + view + " pointer reversals restore the camera without roll or zoom drift");
+                    name + ": close " + view + " pointer reversals restore the full camera orientation and zoom");
                 viewer.EndPointerOrbit(); Capture();
                 await viewer.WaitForRenderAsync(); Capture();
                 ValidateDisplayedScene();
@@ -420,13 +442,13 @@ public partial class MainWindow
                     var initialUp = viewer.CameraUp;
                     const int steps = 32;
                     double angle = Math.PI * 2 / steps;
-                    double gain = zoom == 1 ? .0028125 : .00094921875;
-                    double pixels = sign * angle / gain;
+                    double radius = Math.Floor(Math.Min(viewer.ActualWidth, viewer.ActualHeight) / 2);
+                    double pixels = sign * radius * Math.Sin(angle);
 
                     // The first outward drag must survive both a pending source
                     // frame and release before that frame resolves the pivot.
                     viewer.BeginPointerOrbit(); viewer.OrbitPointer(0, pixels);
-                    Require(viewer.OrbitFocusPending, "pole crossing begins while the selected face is rendering");
+                    Require(viewer.CameraDirection != initialDirection, "pole crossing starts with the first input packet");
                     viewer.EndPointerOrbit(); Capture();
                     await viewer.WaitForRenderAsync(); Capture();
                     Check(!viewer.OrbitFocusPending && viewer.CameraDirection.Y > 0
@@ -436,14 +458,16 @@ public partial class MainWindow
                     ValidateDisplayedScene();
 
                     viewer.BeginPointerOrbit();
-                    Require(!viewer.OrbitFocusPending, "full turn uses the settled pole-crossing frame");
+                    await ResolvePointerFocus();
+                    Require(!viewer.OrbitFocusPending, "full turn resolves the settled pole-crossing view's source focus");
                     var pivot = viewer.OrbitCenter;
                     double maximumPivotError = 0;
                     for (int step = 1; step < steps; step++)
                     {
                         var previousDirection = viewer.CameraDirection;
                         var previousUp = viewer.CameraUp;
-                        viewer.OrbitPointer(0, pixels);
+                        // The radians API tests uninterrupted full camera turns.
+                        viewer.OrbitInteractive(0, sign * angle);
                         ValidateCameraBasis();
                         Require(Math.Abs(Vector3D.AngleBetween(previousDirection, viewer.CameraDirection) - 360d / steps) < 1e-7
                             && Math.Abs(Vector3D.AngleBetween(previousUp, viewer.CameraUp) - 360d / steps) < 1e-7
@@ -463,7 +487,7 @@ public partial class MainWindow
                     viewer.EndPointerOrbit(); Capture();
                     await viewer.WaitForRenderAsync(); Capture(); ValidateDisplayedScene();
                     Check((viewer.CameraDirection - initialDirection).Length < 1e-9
-                        && (viewer.CameraUp - initialUp).Length < 1e-9 && viewer.OrbitRoll == 0
+                        && (viewer.CameraUp - initialUp).Length < 1e-9 && (viewer.CameraRight - initialRight).Length < 1e-9
                         && maximumPivotError < 1e-5 && viewer.OrbitCenter == pivot,
                         name + $": {face} at {zoom}x completes 360 degrees with a stable centered pivot and synchronized grid");
                     SaveCloseScreenshot($"full-turn-{face.ToLowerInvariant()}-{zoom}x");
@@ -472,39 +496,37 @@ public partial class MainWindow
 
             async Task ValidateGeometryOrbitFocus()
             {
-                // Starting while a new camera is rendering must keep pointer input
-                // queued until that camera's geometry can establish the pivot.
+                // Pointer motion advances while the detail depth is picked from the original camera.
                 viewer.SetView("FRONT"); viewer.ZoomInteractive(25); Capture();
                 var pendingDirection = viewer.CameraDirection;
                 viewer.BeginPointerOrbit(); viewer.OrbitPointer(20, -10);
-                Check(viewer.OrbitFocusPending && viewer.CameraDirection == pendingDirection,
-                    name + ": an orbit started during a pending camera render waits for matching geometry depth");
+                Check(viewer.OrbitFocusPending && viewer.CameraDirection != pendingDirection,
+                    name + ": an orbit started during a pending camera render rotates immediately");
                 var pendingWatch = Stopwatch.StartNew();
                 while (viewer.OrbitFocusPending && pendingWatch.Elapsed < TimeSpan.FromSeconds(5))
                     await Task.Delay(20);
                 Check(!viewer.OrbitFocusPending && (viewer.CameraDirection - pendingDirection).Length > 1e-6,
-                    name + ": the first matching frame resolves orbit depth and applies queued pointer motion");
+                    name + ": the completed detail-depth pick preserves the pointer rotation");
                 viewer.EndPointerOrbit(); Capture();
                 await viewer.WaitForRenderAsync(); Capture();
 
                 viewer.SetView("RIGHT"); viewer.ZoomInteractive(25); Capture();
-                double releasedHeading = viewer.OrbitHeading, releasedPitch = viewer.OrbitPitch;
+                var releasedOrbit = ToolpathViewer.CenteredOrbitForChecks(viewer, 18, 8);
                 viewer.BeginPointerOrbit(); viewer.OrbitPointer(18, 8); viewer.EndPointerOrbit();
                 Require(viewer.OrbitFocusPending, "release-before-focus check starts with unresolved depth");
                 Capture(); await viewer.WaitForRenderAsync(); Capture();
                 Check(!viewer.OrbitFocusPending && !viewer.RenderPending
-                    && Math.Abs(viewer.OrbitHeading - releasedHeading + 18 * .00094921875) < 1e-9
-                    && Math.Abs(viewer.OrbitPitch - releasedPitch - 8 * .00094921875) < 1e-9,
+                    && ToolpathViewer.MatchesOrbitForChecks(viewer, releasedOrbit),
                     name + ": releasing before focus resolves retains queued pointer motion exactly once");
 
                 viewer.SetView("BACK"); viewer.ZoomInteractive(25); Capture();
-                var directionBeforeFit = viewer.CameraDirection;
                 viewer.BeginPointerOrbit(); viewer.OrbitPointer(30, -20);
+                var directionBeforeFit = viewer.CameraDirection;
                 Require(viewer.OrbitFocusPending, "fit-cancellation check starts with unresolved depth");
                 viewer.Fit(); Capture(); await viewer.WaitForRenderAsync(); Capture();
                 Check(!viewer.OrbitFocusPending && !viewer.RenderPending
                     && viewer.CameraDirection == directionBeforeFit && viewer.ZoomFactor == 1,
-                    name + ": fitting while focus is pending discards old gesture motion and prevents a late orbit");
+                    name + ": fitting during a detail-depth pick preserves the visible orientation and cancels the pick");
 
                 // Near FRONT makes depth errors conspicuous: the old bounding-box
                 // focus plane can be far behind a visible foreground cutting pass.
@@ -540,9 +562,10 @@ public partial class MainWindow
                 ValidateDisplayedScene();
                 var oldFocusCamera = viewer.GetDisplayedCamera();
                 viewer.BeginPointerOrbit();
+                await ResolvePointerFocus();
                 var pivot = viewer.OrbitCenter;
                 var pivotVector = new Vector3D(pivot.X, pivot.Y, pivot.Z);
-                Require(!viewer.OrbitFocusPending, "a matching close-view frame resolves orbit focus immediately");
+                Require(!viewer.OrbitFocusPending, "the matching close view resolves its source-accurate orbit focus");
 
                 // This source scan is deliberately confined to the opt-in harness.
                 // Verify the selected center-ray depth against unsimplified cuts.
@@ -599,6 +622,18 @@ public partial class MainWindow
                     maximumCenterErrorPixels = maximumCenterError });
             }
 
+            async Task ResolvePointerFocus()
+            {
+                // Wait for the asynchronously selected detail depth before checking pivot stability.
+                var deadline = Stopwatch.StartNew();
+                while (viewer.OrbitFocusPending)
+                {
+                    if (deadline.Elapsed > TimeSpan.FromSeconds(5))
+                        throw new TimeoutException("Pointer source focus did not complete within five seconds.");
+                    await Task.Delay(1);
+                }
+            }
+
             void SaveCloseScreenshot(string suffix)
             {
                 var image = Capture();
@@ -621,8 +656,6 @@ public partial class MainWindow
                     && Math.Abs(Vector3D.DotProduct(right, up)) < 1e-9
                     && (Vector3D.CrossProduct(right, up) - direction).Length < 1e-9,
                     "interactive camera basis stays finite, orthonormal and right-handed");
-                Require(double.IsFinite(viewer.OrbitPitch) && Math.Abs(viewer.OrbitPitch) <= Math.PI + 1e-12,
-                    "orbit pitch wraps full turns while retaining a finite camera basis");
             }
 
             void ValidateDisplayedScene()

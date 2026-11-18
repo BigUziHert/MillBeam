@@ -149,14 +149,16 @@ internal sealed class FakeTransport : IGrblTransport
             Machine = new(-2, -2, -2);
             State = "Idle";
         }
-        else if (Regex.IsMatch(command, @"^G21 G90 G54 G1 X0 Y0 Z0 F\d+(?:\.\d+)?$"))
+        else if (command == "G21 G90 G54") { ActiveWcs = "G54"; ParserInches = false; }
+        else if (Regex.Match(command, @"^G21 G90 G54 G1 (X0 Y0|Z([-+\d.]+)) F\d+(?:\.\d+)?$") is { Success: true } move)
         {
             ParserInches = false;
             ActiveWcs = "G54";
             _pendingWcoOmissions = OmitWcoAfterWorkForQueries;
             if (!IgnoreWorkMove)
             {
-                _workMoveTarget = new(G54.X + G92.X, G54.Y + G92.Y, G54.Z + G92.Z + ToolLength);
+                _workMoveTarget = move.Groups[1].Value == "X0 Y0" ? Machine with { X = G54.X + G92.X, Y = G54.Y + G92.Y } :
+                    Machine with { Z = double.Parse(move.Groups[2].Value, CultureInfo.InvariantCulture) + G54.Z + G92.Z + ToolLength };
                 State = "Run";
                 if (!HoldWorkMove) CompleteWorkMove();
             }
@@ -195,6 +197,7 @@ internal sealed class FakeTransport : IGrblTransport
     public void CompleteWorkMove()
     {
         if (_workMoveTarget is not { } target || !IsOpen) return;
+        HoldWorkMove = false;
         Machine = target;
         _workMoveTarget = null;
         State = "Idle";

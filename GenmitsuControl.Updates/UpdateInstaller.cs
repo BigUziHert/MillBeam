@@ -30,6 +30,10 @@ public static class UpdateInstaller
             throw new UpdateException("Automatic installation is available in the packaged MillBeam.exe. Open GitHub releases to download it.");
         if (!Path.GetFullPath(targetPath).Equals(Path.GetFullPath(currentPath), StringComparison.OrdinalIgnoreCase))
             throw new UpdateException("Updates can only replace the running MillBeam application.");
+        string? installed = FileVersionInfo.GetVersionInfo(currentPath).ProductVersion?.Split('+')[0];
+        if (!ReleaseVersion.TryParse(installed, out var baseline) || !ReleaseVersion.TryParse(update.Release.Version, out var incoming) ||
+            incoming.CompareTo(baseline) <= 0)
+            throw new UpdateException("The selected update must be newer than the currently installed executable.");
         return PrepareCurrentProcessAsync(update, targetPath, cancellationToken);
     }
 
@@ -67,7 +71,8 @@ public static class UpdateInstaller
         var scriptPath = Path.Combine(directory, "InstallUpdate.ps1");
         var planPath = Path.Combine(directory, "install-plan.json");
         var parentPath = parent.MainModule?.FileName ?? throw new UpdateException("The running application could not be identified.");
-        var plan = new InstallPlan(downloadPath, targetPath, update.Release.SizeBytes, update.Release.Sha256,
+        var plan = new InstallPlan(downloadPath, targetPath, update.Release.SizeBytes, update.Release.Sha256, update.Release.Version,
+            FileVersionInfo.GetVersionInfo(targetPath).ProductVersion,
             parent.Id, parent.StartTime.ToUniversalTime().Ticks, Path.GetFullPath(parentPath),
             (int)parentExitTimeout.TotalMilliseconds, Guid.NewGuid().ToString("N"), launchVisible ? "Normal" : "Hidden");
         await using (var script = Assembly.GetExecutingAssembly().GetManifestResourceStream("GenmitsuControl.Updates.InstallUpdate.ps1")
@@ -84,28 +89,43 @@ public static class UpdateInstaller
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardError = true,
             WindowStyle = ProcessWindowStyle.Hidden,
             WorkingDirectory = directory
         };
+        // Use modules shipped with the selected Windows PowerShell, even when MillBeam
+        // was launched from PowerShell 7 with an incompatible PSModulePath.
+        start.Environment["PSModulePath"] = Path.Combine(Path.GetDirectoryName(start.FileName)!, "Modules");
         foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-PlanPath", planPath })
             start.ArgumentList.Add(argument);
         try
         {
             using var helper = Process.Start(start) ?? throw new UpdateException("The update installer could not be started.");
+            var stderr = helper.StandardError.ReadToEndAsync();
             var readyPath = Path.Combine(directory, "ready");
             var resultPath = Path.Combine(directory, "result.json");
             while (true)
             {
                 timeout.Token.ThrowIfCancellationRequested();
-                if (File.Exists(readyPath) && await File.ReadAllTextAsync(readyPath, timeout.Token) == plan.Nonce)
-                    return handoff;
+                try
+                {
+                    if (File.Exists(readyPath) && await File.ReadAllTextAsync(readyPath, timeout.Token) == plan.Nonce)
+                        return handoff;
+                }
+                catch (IOException) { /* Antivirus can briefly lock the ready marker. */ }
                 if (File.Exists(resultPath))
                 {
                     var error = await File.ReadAllTextAsync(resultPath, timeout.Token);
                     using var result = JsonDocument.Parse(error);
                     throw new UpdateException(result.RootElement.GetProperty("Message").GetString() ?? "The installer could not prepare the update.");
                 }
-                if (helper.HasExited) throw new UpdateException("The update installer exited before it was ready. MillBeam has been left unchanged.");
+                if (helper.HasExited)
+                {
+                    if (File.Exists(resultPath)) continue;
+                    string? detail = (await stderr).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                        .LastOrDefault(line => !string.IsNullOrWhiteSpace(line));
+                    throw new UpdateException($"The update installer exited before it was ready (exit {helper.ExitCode}). {detail}".TrimEnd());
+                }
                 await Task.Delay(100, timeout.Token);
             }
         }
@@ -137,6 +157,6 @@ public static class UpdateInstaller
             throw new UpdateException("The downloaded update failed its integrity check. The installed application has been left unchanged.");
     }
 
-    private sealed record InstallPlan(string DownloadPath, string TargetPath, long SizeBytes, string Sha256,
+    private sealed record InstallPlan(string DownloadPath, string TargetPath, long SizeBytes, string Sha256, string Version, string? InstalledVersion,
         int ParentId, long ParentStartTicks, string ParentPath, int ParentExitTimeoutMilliseconds, string Nonce, string LaunchWindowStyle);
 }

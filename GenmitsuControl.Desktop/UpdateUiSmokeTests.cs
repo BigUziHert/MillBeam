@@ -31,7 +31,7 @@ public partial class UpdateWindow
             } }
         } });
 
-        foreach (string scenario in new[] { "Up to date", "Newer release", "Check failed", "Close during check", "Close during download", "Preparation failed", "Close during preparation" })
+        foreach (string scenario in new[] { "Up to date", "Newer release", "Unsigned installation", "Check failed", "Close during check", "Close during download", "Preparation failed", "Close during preparation" })
         {
             void Assert(bool condition, string description)
             {
@@ -78,7 +78,8 @@ public partial class UpdateWindow
                 if (scenario == "Close during preparation") await WaitForCancellation(token);
                 throw new UpdateException("Simulated installation preparation failure; no installer was started.");
             }
-            var window = new UpdateWindow(new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan }, "1.5.0-dev.1.1", FakePrepare)
+            var window = new UpdateWindow(new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan }, "1.5.0-dev.1.1", FakePrepare,
+                signedInstallation: scenario != "Unsigned installation")
             {
                 ShowActivated = false,
                 WindowStartupLocation = WindowStartupLocation.Manual,
@@ -104,6 +105,12 @@ public partial class UpdateWindow
                     {
                         Assert(window._release is null && window.UpdateStatus.Text.Contains("No newer release"), "an empty release list reports up to date");
                         Assert((string)window.UpdateAction.Content == "Check again", "up-to-date action offers another check");
+                    }
+                    else if (scenario == "Unsigned installation")
+                    {
+                        Assert((string)window.UpdateAction.Content == "View release" && window.UpdateDetail.Text.Contains("manually"),
+                            "unsigned installations explain the one-time manual upgrade");
+                        Assert(requestCount == 1 && prepareCount == 0, "no installer or executable download starts during the check");
                     }
                     else if (scenario == "Check failed")
                     {

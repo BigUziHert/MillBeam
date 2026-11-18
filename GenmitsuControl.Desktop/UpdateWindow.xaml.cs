@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Windows;
 using GenmitsuControl.Updates;
 
@@ -12,6 +14,7 @@ public partial class UpdateWindow : Window
     private readonly CancellationTokenSource _lifetime = new();
     private readonly GitHubUpdateClient _client;
     private readonly string _version;
+    private readonly bool _signedInstallation;
     private readonly Func<PreparedUpdate, string, CancellationToken, Task<UpdateHandoff>> _prepareUpdate;
     private UpdateRelease? _release;
     private bool _working;
@@ -20,16 +23,24 @@ public partial class UpdateWindow : Window
 
     public UpdateWindow() : this(GitHubUpdateClient.CreateHttpClient(),
         (Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "1.5.0-dev.0.0").Split('+')[0],
-        UpdateInstaller.PrepareAsync) { }
+        UpdateInstaller.PrepareAsync, HasEmbeddedSignature()) { }
+
+    private static bool HasEmbeddedSignature()
+    {
+        if (Environment.ProcessPath is not { } path) return false;
+        try { using var certificate = X509Certificate.CreateFromSignedFile(path); return true; }
+        catch (CryptographicException) { return false; }
+    }
 
     // Tests use an in-memory HTTP handler and a preparation delegate that cannot
     // start an installer, so exercising the real dialog never reaches a network
     // or replaces a file.
     internal UpdateWindow(HttpClient http, string version,
-        Func<PreparedUpdate, string, CancellationToken, Task<UpdateHandoff>> prepareUpdate)
+        Func<PreparedUpdate, string, CancellationToken, Task<UpdateHandoff>> prepareUpdate, bool signedInstallation = true)
     {
         _http = http;
         _version = version;
+        _signedInstallation = signedInstallation;
         _prepareUpdate = prepareUpdate;
         InitializeComponent();
         _client = new GitHubUpdateClient(_http);
@@ -61,6 +72,11 @@ public partial class UpdateWindow : Window
             UpdateStatus.Text = _release is null ? "No newer release is available." : "MillBeam " + _release.Version + " is available.";
             UpdateDetail.Text = _release is null ? "You're up to date for the selected release channel." : "Download, verify, and restart to install this release.";
             UpdateAction.Content = _release is null ? "Check again" : "Download and install";
+            if (_release is not null && !_signedInstallation)
+            {
+                UpdateDetail.Text = "This copy has no embedded publisher signature. Install the signed release manually to enable in-app updates.";
+                UpdateAction.Content = "View release";
+            }
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception ex) { ShowFailure("Could not check for updates.", ex); }
@@ -79,6 +95,11 @@ public partial class UpdateWindow : Window
     {
         if (_working) return;
         if (_release is null) { await CheckAsync(); return; }
+        if (!_signedInstallation)
+        {
+            OpenReleasePage(_release.HtmlUrl);
+            return;
+        }
         SetWorking(true);
         UpdateStatus.Text = "Downloading MillBeam " + _release.Version + "…";
         UpdateDetail.Text = "The download will be checked before anything is installed.";
@@ -105,9 +126,11 @@ public partial class UpdateWindow : Window
         UpdateAction.Content = "Check again";
     }
 
-    private void Releases_Click(object sender, RoutedEventArgs e)
+    private void Releases_Click(object sender, RoutedEventArgs e) => OpenReleasePage("https://github.com/BigUziHert/MillBeam/releases");
+
+    private void OpenReleasePage(string url)
     {
-        try { Process.Start(new ProcessStartInfo("https://github.com/BigUziHert/MillBeam/releases") { UseShellExecute = true }); }
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
         catch (Exception ex) { UpdateDetail.Text = "Could not open GitHub: " + ex.Message; }
     }
 }

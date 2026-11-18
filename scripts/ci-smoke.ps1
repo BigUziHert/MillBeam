@@ -9,6 +9,7 @@ Set-StrictMode -Version Latest
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 $results = [IO.Path]::GetFullPath($ResultsDirectory)
 foreach ($scenario in @(
+    @{ Name = 'gpu-library'; Option = '--gpu-library-test'; Prefix = 'gpu-library' },
     @{ Name = 'ui'; Option = '--smoke-test'; Prefix = 'ui-smoke' },
     @{ Name = 'job-ui'; Option = '--job-ui-test'; Prefix = 'job-ui-smoke' },
     @{ Name = 'shutdown'; Option = '--shutdown-test'; Prefix = 'shutdown-smoke' },

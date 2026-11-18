@@ -41,7 +41,7 @@ public sealed partial class GrblController
     /// subsequent status confirms Idle. A failed or stopped job is never resumed.
     /// The caller can await this task while invoking the dedicated pause/stop APIs.
     /// </summary>
-    public async Task StartJobAsync(GCodeProgram program, CancellationToken ct = default)
+    public async Task StartJobAsync(GCodeProgram program, CancellationToken ct = default, AxisPosition? confirmedWorkPosition = null)
     {
         ArgumentNullException.ThrowIfNull(program);
         JobRun run;
@@ -71,18 +71,28 @@ public sealed partial class GrblController
             var parameters = await SendCommandAsync("$#", linked.Token).ConfigureAwait(false);
             await ReadCoordinatesAsync(linked.Token).ConfigureAwait(false);
             AxisPosition start;
+            AxisPosition? rapidRates;
             lock (_sync)
             {
                 RequireJobLocked(run);
                 RequireJobStartLocked(parameters);
                 start = _work!;
+                if (confirmedWorkPosition is not null && !SamePosition(confirmedWorkPosition, start, PositionToleranceLocked()))
+                    throw new InvalidOperationException("Work position changed after setup confirmation. Check work zero and tool again.");
+                rapidRates = GCodeParser.GetRapidRates(_settings);
             }
             // Validation can cover millions of lines. Keep it cancellable and off the caller's
             // synchronization context; Stop/disconnect must remain responsive while preparing.
-            var validated = await Task.Run(() => GCodeParser.Parse(program.SourceText, program.Name, start,
-                linked.Token), linked.Token).ConfigureAwait(false);
+            var validated = program.CanReuseAt(start, rapidRates) ? program :
+                await Task.Run(() => GCodeParser.Parse(program.SourceText, program.Name, start,
+                    linked.Token, rapidRates), linked.Token).ConfigureAwait(false);
             if (!validated.HasMotion || validated.Lines.Count == 0)
                 throw new InvalidOperationException("The file does not contain a supported toolpath.");
+            lock (_sync)
+            {
+                RequireJobLocked(run);
+                CheckTravelLocked(validated.Min, validated.Max);
+            }
 
             // Establish only modal state, never move or write offsets/settings.
             // File validation requires explicit units, distance mode, feed and
@@ -92,7 +102,7 @@ public sealed partial class GrblController
             lock (_sync)
             {
                 RequireJobLocked(run);
-                if (_state != "Idle" || _work is null || !SamePosition(start, _work, PositionToleranceLocked()))
+                if (_state != "Idle" || _work is null || _wco is null || _g54 is null || !SamePosition(_g54, _wco, PositionToleranceLocked()) || !SamePosition(start, _work, PositionToleranceLocked()))
                     throw new InvalidOperationException("The work position changed while preparing the job. Import and check the file again.");
                 _jobProgram = validated;
                 _job = _job with { State = GCodeJobState.Running, TotalLines = validated.Lines.Count, Message = "Running G-code…" };
@@ -100,22 +110,7 @@ public sealed partial class GrblController
             }
             Changed();
 
-            foreach (var line in validated.Lines)
-            {
-                linked.Token.ThrowIfCancellationRequested();
-                lock (_sync)
-                {
-                    RequireJobLocked(run);
-                    _job = _job with { CurrentSourceLine = line.SourceLine };
-                }
-                await SendCommandAsync(line.Command, linked.Token, job: run).ConfigureAwait(false);
-                lock (_sync)
-                {
-                    RequireJobLocked(run);
-                    _job = _job with { AcknowledgedLines = _job.AcknowledgedLines + 1 };
-                }
-                Changed();
-            }
+            await StreamJobAsync(validated, run, linked.Token).ConfigureAwait(false);
             lock (_sync)
             {
                 RequireJobLocked(run);
@@ -268,14 +263,31 @@ public sealed partial class GrblController
         finally { lock (_sync) run.Resuming = false; Changed(); }
     }
 
-    public Task StopJobAsync(CancellationToken ct = default)
+    public Task StopJobAsync(CancellationToken ct = default) =>
+        TerminateAsync("Job stopped. Reconnect and verify position before starting again.", true, stopJob: true);
+
+    private void CheckTravelLocked(AxisPosition min, AxisPosition max)
     {
-        lock (_sync)
+        if (!_settings.TryGetValue(22, out double homing) || homing is not (0 or 1) ||
+            _homingOriginAtSwitch && !_settings.ContainsKey(23))
+            throw new InvalidOperationException("Cannot check travel without the GRBL homing configuration.");
+        for (int i = 0; i < 3; ++i)
         {
-            if (_jobRun is not null)
-                _job = _job with { State = GCodeJobState.Stopped, Message = "Job stopped. Reconnect and check machine position before starting again." };
+            char axis = "XYZ"[i];
+            if (!_settings.TryGetValue(130 + i, out double travel) || travel <= 0)
+                throw new InvalidOperationException($"Cannot check {axis} travel. Verify GRBL setting ${130 + i}.");
+            var low = AxisValue(min, axis) + AxisValue(_wco!, axis);
+            var high = AxisValue(max, axis) + AxisValue(_wco!, axis);
+            // Standard GRBL places homed axes in negative machine space. With
+            // homing disabled a power-on origin is arbitrary; only span is known.
+            // Only allow arithmetic roundoff here. Status-report resolution is
+            // much larger and would admit genuinely out-of-travel endpoints.
+            const double tolerance = 1e-9;
+            bool positive = _homingOriginAtSwitch && (((int)_settings.GetValueOrDefault(23) & (1 << i)) != 0);
+            bool outsideMachine = positive ? low < -tolerance || high > travel + tolerance : low < -travel - tolerance || high > tolerance;
+            if (high - low > travel + tolerance || homing == 1 && outsideMachine)
+                throw new InvalidOperationException($"Path exceeds configured {axis} travel (${130 + i} = {travel:0.###} mm). Check work zero and machine position.");
         }
-        return StopAsync(ct);
     }
 
     private void RequireJobStartLocked(string[] parameters)
@@ -301,7 +313,64 @@ public sealed partial class GrblController
             throw new OperationCanceledException("The job was stopped or invalidated. No further lines were queued.");
     }
 
-    private async Task WriteJobCommandAsync(string command, JobRun run, CancellationToken ct)
+    private async Task StreamJobAsync(GCodeProgram program, JobRun run, CancellationToken ct)
+    {
+        // Keep the normal send/response path on mills. Dense laser paths can
+        // use a byte-counted window when the device advertises its RX capacity.
+        int capacity;
+        lock (_sync) capacity = SettingEqualsLocked(32, 1) ? _receiveCapacity : 0;
+        bool linearFeed = false;
+        var outstanding = new Queue<(PendingCommand Response, int SourceLine, int Bytes)>();
+        int occupied = 0;
+        void Accepted(int sourceLine)
+        {
+            lock (_sync)
+            {
+                RequireJobLocked(run);
+                _job = _job with { AcknowledgedLines = _job.AcknowledgedLines + 1, CurrentSourceLine = sourceLine };
+            }
+            Changed();
+        }
+        async Task Receive()
+        {
+            var first = outstanding.Dequeue();
+            await WaitForJobAcknowledgementAsync(first.Response, run, ct).ConfigureAwait(false);
+            occupied -= first.Bytes;
+            Accepted(first.SourceLine);
+        }
+        foreach (var line in program.Lines)
+        {
+            ct.ThrowIfCancellationRequested();
+            string command = line.Command;
+            int bytes = command.Length + 1; // Parser emits ASCII, sender appends LF.
+            // Tool, dwell, modal and program-end blocks remain synchronization
+            // boundaries. Only verified linear laser blocks can share the window.
+            bool buffer = bytes <= capacity && (linearFeed || command.StartsWith('G')) &&
+                BufferedLaserLine.IsMatch(command) && command.AsSpan().IndexOfAny('X', 'Y', 'Z') >= 0;
+            linearFeed = buffer;
+            while (outstanding.Count > 0 && (!buffer || occupied + bytes > capacity || outstanding.Peek().Response.Completion.Task.IsCompleted))
+                await Receive().ConfigureAwait(false);
+            if (!buffer)
+            {
+                lock (_sync) { RequireJobLocked(run); _job = _job with { CurrentSourceLine = line.SourceLine }; }
+                await SendCommandAsync(command, ct, job: run).ConfigureAwait(false);
+                Accepted(line.SourceLine);
+            }
+            else
+            {
+                var response = new PendingCommand(command, line.SourceLine);
+                await WriteJobCommandAsync(command, run, ct, response).ConfigureAwait(false);
+                outstanding.Enqueue((response, line.SourceLine, bytes));
+                occupied += bytes;
+            }
+        }
+        while (outstanding.Count > 0) await Receive().ConfigureAwait(false);
+    }
+
+    private static readonly Regex BufferedLaserLine = new(@"^(?:G0?1)?(?:[XYZFS][-+]?(?:\d+(?:\.\d*)?|\.\d+))+$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private readonly Queue<PendingCommand> _streamResponses = new();
+
+    private async Task WriteJobCommandAsync(string command, JobRun run, CancellationToken ct, PendingCommand? response = null)
     {
         while (true)
         {
@@ -317,11 +386,17 @@ public sealed partial class GrblController
                         if (_state is not ("Idle" or "Run"))
                             throw new InvalidOperationException($"Job dispatch requires Idle or Run; controller is {_state}.");
                         ct.ThrowIfCancellationRequested();
+                        if (response is not null) _streamResponses.Enqueue(response);
                         run.HasDispatched = true;
                         write = _transport.WriteAsync(Encoding.ASCII.GetBytes(command + "\n"), ct);
                     }
                 }
-                if (write is not null) { await write.ConfigureAwait(false); return; }
+                if (write is not null)
+                {
+                    await write.ConfigureAwait(false);
+                    if (response is not null) WriteLog($"> {command}");
+                    return;
+                }
             }
             finally { _writeGate.Release(); }
             await Task.Delay(30, ct).ConfigureAwait(false);
@@ -348,6 +423,7 @@ public sealed partial class GrblController
 
     private async Task<string[]> WaitForJobAcknowledgementAsync(PendingCommand pending, JobRun run, CancellationToken ct)
     {
+        if (pending.Completion.Task.IsCompleted) return await pending.Completion.Task.ConfigureAwait(false);
         // Planner-full, synchronization commands and feed hold can legitimately
         // delay 'ok' indefinitely. The independent status poll remains a liveness
         // watchdog. An unacknowledged command at Idle still times out and closes

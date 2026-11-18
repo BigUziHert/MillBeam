@@ -18,8 +18,11 @@ public sealed class GCodeProgram
     public IReadOnlyList<ToolpathSegment> Segments { get; }
     public AxisPosition Min { get; }
     public AxisPosition Max { get; }
-    /// <summary>Constant-speed estimate, including dwell. Rapids assume 1000 mm/min; acceleration is not modeled.</summary>
+    /// <summary>Constant-speed estimate, including dwell. Acceleration is not modeled.</summary>
     public TimeSpan EstimatedDuration { get; }
+    public AxisPosition? RapidRates { get; }
+    internal bool CanReuseAt(AxisPosition start, AxisPosition? rapidRates) =>
+        _startPosition == start && RapidRates == rapidRates;
     public bool UsesInches { get; }
     /// <summary>The optional single tool number declared by the file. GRBL tracks this value without changing tools.</summary>
     public int? ToolNumber { get; }
@@ -31,7 +34,7 @@ public sealed class GCodeProgram
 
     internal GCodeProgram(string name, string sourceText, GCodeStorage<GCodeLine> lines, GCodeStorage<ToolpathSegment> segments,
         AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition,
-        int? toolNumber, bool requiresInitialToolSetup, GCodeStorage<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition)
+        int? toolNumber, bool requiresInitialToolSetup, GCodeStorage<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition, AxisPosition? rapidRates)
     {
         Name = name;
         SourceText = sourceText;
@@ -40,6 +43,7 @@ public sealed class GCodeProgram
         Min = min;
         Max = max;
         EstimatedDuration = TimeSpan.FromSeconds(seconds);
+        RapidRates = rapidRates;
         UsesInches = usesInches;
         RequiresStartPosition = requiresStartPosition;
         ToolNumber = toolNumber;
@@ -92,7 +96,13 @@ public static class GCodeParser
     private const double RapidMillimetersPerMinute = 1000;
     private const double TwoPi = 2 * Math.PI;
 
-    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null, CancellationToken cancellationToken = default)
+    public static AxisPosition? GetRapidRates(IReadOnlyDictionary<int, double> settings) =>
+        settings.TryGetValue(110, out var x) && settings.TryGetValue(111, out var y) && settings.TryGetValue(112, out var z)
+        && ValidRate(x) && ValidRate(y) && ValidRate(z) ? new(x, y, z) : null;
+
+    private static bool ValidRate(double rate) => double.IsFinite(rate) && rate > 0;
+
+    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null, CancellationToken cancellationToken = default, AxisPosition? rapidRates = null)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(fileName);
@@ -101,6 +111,8 @@ public static class GCodeParser
             throw new FormatException("The G-code file exceeds the 128 MiB text limit.");
         if (startPosition is not null && !ValidPosition(startPosition))
             throw new ArgumentOutOfRangeException(nameof(startPosition), "Starting coordinates must be finite and within ±1,000,000 mm.");
+        if (rapidRates is not null && !(ValidRate(rapidRates.X) && ValidRate(rapidRates.Y) && ValidRate(rapidRates.Z)))
+            throw new ArgumentOutOfRangeException(nameof(rapidRates), "Rapid rates must be finite and positive.");
 
         var lines = new GCodeStorage<GCodeLine>();
         var segments = new GCodeStorage<ToolpathSegment>();
@@ -297,11 +309,16 @@ public static class GCodeParser
                 if (motion is 0 or 1)
                 {
                     if (hasArc) throw Error(sourceLine, "I, J and R are only supported with G2/G3 arcs.");
-                    var length = Distance(position, target);
-                    AddSegment(target, motion == 0, length / (motion == 0 ? RapidMillimetersPerMinute : feed!.Value) * 60);
+                    double minutes = motion == 0 && rapidRates is not null
+                        ? Math.Max(Math.Abs(target.X - position.X) / rapidRates.X,
+                            Math.Max(Math.Abs(target.Y - position.Y) / rapidRates.Y, Math.Abs(target.Z - position.Z) / rapidRates.Z))
+                        : Distance(position, target) / (motion == 0 ? RapidMillimetersPerMinute : feed!.Value);
+                    AddSegment(target, motion == 0, minutes * 60);
                 }
                 else
                 {
+                    if (!values.ContainsKey('X') && !values.ContainsKey('Y'))
+                        throw Error(sourceLine, "GRBL requires an X or Y endpoint on every G17 arc. For a full circle, repeat the starting X or Y in absolute mode, or use X0 in incremental mode.");
                     if (!knownX || !knownY)
                         throw Error(sourceLine, "The arc start is unknown. First position X and Y in G90, or supply a known starting work position.");
                     if (!hasArc) throw Error(sourceLine, "G2/G3 requires I/J center offsets or an R radius.");
@@ -357,7 +374,7 @@ public static class GCodeParser
         var minimum = double.IsPositiveInfinity(minX) ? position : new AxisPosition(minX, minY, minZ);
         var maximum = double.IsNegativeInfinity(maxX) ? position : new AxisPosition(maxX, maxY, maxZ);
         return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum, maximum,
-            seconds, usedInches, requiresStart, selectedTool, requiresInitialToolSetup, previewIntervals, initialPosition, position);
+            seconds, usedInches, requiresStart, selectedTool, requiresInitialToolSetup, previewIntervals, initialPosition, position, rapidRates);
     }
 
     private static bool Matches(StringBuilder canonical, ReadOnlySpan<char> source)
@@ -459,8 +476,14 @@ public static class GCodeParser
             radius = Math.Abs(radiusWord * scale);
             double dx = end.X - start.X, dy = end.Y - start.Y;
             double chord = Math.Sqrt(dx * dx + dy * dy);
-            if (radius <= 0 || radius > MaximumCoordinate || chord < 1e-9 || chord > 2 * radius + 1e-7)
+            if (radius <= 0 || radius > MaximumCoordinate || chord < 1e-9 || chord > 2 * radius)
                 throw Error(sourceLine, "Invalid R arc radius or endpoints. Full circles require I/J.");
+            // GRBL computes the centre from 4*r*r - dx*dx - dy*dy in single precision,
+            // after applying work offsets. Near a diameter, rounding can change its sign.
+            double coordinateScale = Math.Max(radius, Math.Max(Math.Max(Math.Abs(start.X), Math.Abs(start.Y)),
+                Math.Max(Math.Abs(end.X), Math.Abs(end.Y))));
+            if (2 * radius - chord <= Math.Max(0.0001, 8 * 1.1920929e-7 * coordinateScale))
+                throw Error(sourceLine, "R arc is too close to a semicircle for reliable GRBL positioning. Use I/J center offsets.");
             double offset = Math.Sqrt(Math.Max(0, radius * radius - chord * chord / 4));
             centerX = (start.X + end.X) / 2 - dy / chord * offset;
             centerY = (start.Y + end.Y) / 2 + dx / chord * offset;
@@ -490,9 +513,11 @@ public static class GCodeParser
 
     private static double Sweep(AxisPosition start, AxisPosition end, double x, double y, bool clockwise)
     {
-        double from = Math.Atan2(start.Y - y, start.X - x), to = Math.Atan2(end.Y - y, end.X - x);
-        double result = clockwise ? from - to : to - from;
-        if (result <= 0) result += TwoPi;
+        double sx = start.X - x, sy = start.Y - y, ex = end.X - x, ey = end.Y - y;
+        double angle = Math.Atan2(sx * ey - sy * ex, sx * ex + sy * ey);
+        double result = clockwise ? -angle : angle;
+        // GRBL 1.1 mc_arc treats a directed sweep within this tolerance of zero as a full turn.
+        if (result <= 5e-7) result += TwoPi;
         return result;
     }
 

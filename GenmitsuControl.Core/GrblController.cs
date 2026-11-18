@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace GenmitsuControl.Core;
 
 /// <summary>
-/// A GRBL 1.1 connection with one acknowledged command in flight. No motion or
+/// A GRBL 1.1 connection with ordered command acknowledgements. No motion or
 /// configuration writes are replayed after an error, reset, or lost connection.
 /// </summary>
 public sealed partial class GrblController : IAsyncDisposable
@@ -18,10 +18,14 @@ public sealed partial class GrblController : IAsyncDisposable
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly SemaphoreSlim _statusGate = new(1, 1);
     private readonly Dictionary<int, double> _settings = new();
+    private bool _homingOriginAtSwitch;
+    private int _receiveCapacity;
     private readonly List<TaskCompletionSource<bool>> _statusWaiters = new();
     private CancellationTokenSource? _session;
     private Task? _pollTask;
     private TaskCompletionSource<bool>? _terminationCompletion;
+    private TaskCompletionSource<bool>? _stoppingHold;
+    private bool _bypassStoppingHold;
     private PendingCommand? _pending;
     private bool _connected, _ready, _busy, _terminating, _disposed, _unitsKnown, _homing, _modeSwitchIncomplete;
     private long _generation;
@@ -54,9 +58,10 @@ public sealed partial class GrblController : IAsyncDisposable
 
     private sealed class JogIntentCancelledException() : InvalidOperationException("The jog was stopped or its saved destination was invalidated. No further movement was queued.");
 
-    private sealed class PendingCommand(string command)
+    private sealed class PendingCommand(string command, int sourceLine = 0)
     {
         public string Command { get; } = command;
+        public int SourceLine { get; } = sourceLine;
         public List<string> Lines { get; } = new();
         public TaskCompletionSource<string[]> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -132,6 +137,8 @@ public sealed partial class GrblController : IAsyncDisposable
             // never put configuration or motion in a startup queue.
             await Task.Delay(_startupDelay, linked.Token).ConfigureAwait(false);
             await ReadControllerAsync(linked.Token).ConfigureAwait(false);
+            try { await SendCommandAsync("$I", linked.Token).ConfigureAwait(false); }
+            catch (GrblCommandException) { WriteLog("Build options unavailable; using standard GRBL travel convention and send/response streaming."); }
             await ReadCoordinatesAsync(linked.Token).ConfigureAwait(false);
             lock (_sync)
             {
@@ -236,32 +243,64 @@ public sealed partial class GrblController : IAsyncDisposable
         SetMessage("Homing complete; controller is Idle. Work datum was not changed.");
     }, ct);
 
-    /// <summary>Move all axes together to G54 work zero at the requested feed. Does not alter offsets.</summary>
-    public Task MoveToWorkZeroAsync(double feed, CancellationToken ct = default)
+    public Task UnlockAlarmAsync(CancellationToken ct = default) => RunOperationAsync("Unlock alarm", async token =>
+    {
+        await RequireStateAsync(token, allowAlarm: true).ConfigureAwait(false);
+        bool wasAlarm = CurrentState() == "Alarm";
+        await SendCommandAsync("$X", token).ConfigureAwait(false);
+        InvalidateCoordinates();
+        await ReadCoordinatesAsync(token).ConfigureAwait(false);
+        if (CurrentState() != "Idle") throw new InvalidOperationException("The controller did not return to Idle after unlock.");
+        SetMessage(wasAlarm ? "Alarm unlocked. Machine position may have been lost. Verify position and work zero before moving." : "Controller is already Idle.");
+    }, ct);
+
+    /// <summary>Traverse at or above the selected G54 clearance height, then lower to work zero.</summary>
+    public Task MoveToWorkZeroAsync(double feed, CancellationToken ct = default, double clearanceZ = 5, double? zFeed = null)
     {
         if (!double.IsFinite(feed) || feed <= 0 || feed > 10000)
             throw new ArgumentOutOfRangeException(nameof(feed), "Work return feed must be positive and no more than 10,000 mm/min.");
-        string command = string.Create(Invariant, $"G21 G90 G54 G1 X0 Y0 Z0 F{feed:0.###}");
+        double verticalFeed = zFeed ?? feed;
+        if (!double.IsFinite(verticalFeed) || verticalFeed < .001 || verticalFeed > 10000) throw new ArgumentOutOfRangeException(nameof(zFeed));
+        if (!double.IsFinite(clearanceZ) || clearanceZ < .001 || clearanceZ > 1000) throw new ArgumentOutOfRangeException(nameof(clearanceZ));
         // Reject values that would round down to a zero feed on the controller.
         if (feed < 0.001)
             throw new ArgumentOutOfRangeException(nameof(feed), "Work return feed must be at least 0.001 mm/min.");
         return RunOperationAsync("Move to work zero", async token =>
         {
             await MutateAsync("M5", token).ConfigureAwait(false);
-            await MutateAsync(command, token).ConfigureAwait(false);
-            // G54 selection can change WCO. Discard the pre-move coordinate cache
-            // even if the controller acknowledged the command before starting motion.
+            await MutateAsync("G21 G90 G54", token).ConfigureAwait(false);
             InvalidateCoordinates();
             await ReadModalAsync(token).ConfigureAwait(false);
+            await ReadCoordinatesAsync(token).ConfigureAwait(false);
+            AxisPosition start;
+            double traverseZ, tolerance;
             lock (_sync)
-                if (_activeSystem != "G54") throw new InvalidOperationException("Work return did not select G54.");
-            SetMessage("Moving to G54 work zero. All axes may move together; wait for Idle.");
-            await WaitForWorkZeroAsync(token).ConfigureAwait(false);
+            {
+                if (_activeSystem != "G54" || _work is null || _wco is null || _state != "Idle")
+                    throw new InvalidOperationException("Work return requires fresh G54 coordinates at Idle.");
+                start = _work;
+                tolerance = PositionToleranceLocked();
+                bool traverse = Math.Abs(start.X) > tolerance || Math.Abs(start.Y) > tolerance;
+                traverseZ = traverse ? Math.Max(start.Z, clearanceZ) : start.Z;
+                CheckTravelLocked(new(Math.Min(start.X, 0), Math.Min(start.Y, 0), Math.Min(start.Z, 0)),
+                    new(Math.Max(start.X, 0), Math.Max(start.Y, 0), Math.Max(traverseZ, 0)));
+            }
+            async Task Move(string axes, double speed, AxisPosition target)
+            {
+                await MutateAsync(string.Create(Invariant, $"G21 G90 G54 G1 {axes} F{speed:0.###}"), token).ConfigureAwait(false);
+                await WaitForWorkPositionAsync(target, token).ConfigureAwait(false);
+            }
+            if (traverseZ > start.Z + tolerance)
+                await Move(string.Create(Invariant, $"Z{traverseZ:0.###}"), verticalFeed, start with { Z = traverseZ }).ConfigureAwait(false);
+            if (Math.Abs(start.X) > tolerance || Math.Abs(start.Y) > tolerance)
+                await Move("X0 Y0", feed, new(0, 0, traverseZ)).ConfigureAwait(false);
+            if (Math.Abs(traverseZ) > tolerance)
+                await Move("Z0", verticalFeed, new(0, 0, 0)).ConfigureAwait(false);
             SetMessage("At G54 work zero; controller is Idle. Work datum was not changed.");
         }, ct);
     }
 
-    private async Task WaitForWorkZeroAsync(CancellationToken ct)
+    private async Task WaitForWorkPositionAsync(AxisPosition target, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow.AddMinutes(30);
         int idleAwayReports = 0, idleWithoutCoordinates = 0;
@@ -282,9 +321,9 @@ public sealed partial class GrblController : IAsyncDisposable
                     else
                     {
                         double tolerance = _settings.GetValueOrDefault(13) == 1 ? 0.003 : 0.001;
-                        if (_work.IsZero(tolerance)) return;
+                        if (SamePosition(_work, target, tolerance)) return;
                         if (++idleAwayReports >= 3)
-                            throw new InvalidOperationException("Work return is Idle but the controller did not report G54 work zero.");
+                            throw new InvalidOperationException("Work return stopped short of its requested position. Remaining moves were cancelled.");
                     }
                 }
                 else if (_state == "Run")
@@ -482,12 +521,9 @@ public sealed partial class GrblController : IAsyncDisposable
     }
 
     /// <summary>Real-time GRBL soft reset. Not a physical emergency stop.</summary>
-    public Task StopAsync(CancellationToken ct = default)
-    {
-        lock (_sync)
-            if (_job.IsActive) _job = _job with { State = GCodeJobState.Stopped, Message = "Job stopped. Reconnect and check machine position before starting again." };
-        return TerminateAsync("Software stop sent; connection closed. Reconnect and check machine position before continuing. Use the physical emergency stop for an emergency.", true);
-    }
+    public Task StopAsync(CancellationToken ct = default) =>
+        TerminateAsync("Software stop sent; connection closed. A reset in motion can raise ALARM:3 and lose position. Reconnect and verify the machine.",
+            true, immediate: true, stopJob: true);
 
     public Task SendConsoleAsync(string command, CancellationToken ct = default)
     {
@@ -501,6 +537,7 @@ public sealed partial class GrblController : IAsyncDisposable
         if (command.Contains('!') || command.Contains('~') || (command.Contains('?') && command != "?"))
             throw new InvalidOperationException("Use the dedicated stop and jog controls for real-time control characters.");
         if (normalized == "$H") return HomeAsync(ct);
+        if (normalized == "$X") return UnlockAlarmAsync(ct);
         bool query = normalized is "$$" or "$#" or "$G" or "$I" or "$N" or "$" or "?";
         return RunOperationAsync("Console command", async token =>
         {
@@ -581,7 +618,7 @@ public sealed partial class GrblController : IAsyncDisposable
         lock (_sync)
         {
             if (!_connected || (_state != "Idle" && !(allowAlarm && _state == "Alarm")))
-                throw new InvalidOperationException(allowAlarm ? $"Homing requires Idle or Alarm; controller is {_state}." : $"This action requires Idle; controller is {_state}.");
+                throw new InvalidOperationException(allowAlarm ? $"This action requires Idle or Alarm; controller is {_state}." : $"This action requires Idle; controller is {_state}.");
         }
     }
 
@@ -783,7 +820,12 @@ public sealed partial class GrblController : IAsyncDisposable
         bool startupReset = false, jobFault = false;
         lock (_sync)
         {
-            if (!_connected) return;
+            if (!_connected)
+            {
+                if (_stoppingHold is not null && line.EndsWith('>') && (line == "<Hold:0>" || line.StartsWith("<Hold:0|", StringComparison.Ordinal)))
+                    _stoppingHold.TrySetResult(true);
+                return;
+            }
             if (line.StartsWith('<') && line.EndsWith('>'))
             {
                 ParseStatusLocked(line);
@@ -799,12 +841,18 @@ public sealed partial class GrblController : IAsyncDisposable
                     ClearControllerStateLocked();
                 }
                 ParseDataLocked(line);
-                if (line == "ok") _pending?.Completion.TrySetResult(_pending.Lines.ToArray());
+                if (line == "ok")
+                {
+                    if (_streamResponses.TryDequeue(out var streamed)) streamed.Completion.TrySetResult([]);
+                    else _pending?.Completion.TrySetResult(_pending.Lines.ToArray());
+                }
                 else if (line.StartsWith("error:", StringComparison.OrdinalIgnoreCase))
                 {
                     ClearJogLocked();
+                    var rejected = _streamResponses.TryDequeue(out var streamed) ? streamed : _pending;
+                    if (rejected is { SourceLine: > 0 }) _job = _job with { CurrentSourceLine = rejected.SourceLine };
                     jobFault = FailActiveJobLocked($"Job rejected: {line}. No further lines will be sent.");
-                    _pending?.Completion.TrySetException(new GrblCommandException(_pending.Command, line));
+                    rejected?.Completion.TrySetException(new GrblCommandException(rejected.Command, line));
                 }
                 else if (line.StartsWith("ALARM:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -821,11 +869,18 @@ public sealed partial class GrblController : IAsyncDisposable
         WriteLog($"< {line}");
         Changed();
         if (startupReset) _ = TerminateAsync("Unexpected controller reset. Operation incomplete; reconnect and check machine position.", false);
-        else if (jobFault) _ = TerminateAsync("Job interrupted by controller state or error. Reset sent; reconnect and check the machine before continuing.", true);
+        else if (jobFault) _ = TerminateAsync("Job interrupted by controller state or error. Reconnect and inspect the machine.", true);
     }
 
     private void ParseDataLocked(string line)
     {
+        if (line.StartsWith("[OPT:", StringComparison.Ordinal) && line.EndsWith(']'))
+        {
+            var options = line[5..^1].Split(',');
+            _homingOriginAtSwitch = options[0].Contains('Z');
+            _receiveCapacity = options.Length >= 3 && int.TryParse(options[2], out int size) && size > 1
+                ? Math.Min(size - 1, 127) : 0;
+        }
         var setting = Regex.Match(line, @"^\$(\d+)=([-+0-9.eE]+)");
         if (setting.Success && int.TryParse(setting.Groups[1].Value, out int number) && double.TryParse(setting.Groups[2].Value, NumberStyles.Float, Invariant, out double value) && double.IsFinite(value))
         {
@@ -960,6 +1015,8 @@ public sealed partial class GrblController : IAsyncDisposable
     private void ClearControllerStateLocked()
     {
         ClearJogLocked();
+        _receiveCapacity = 0;
+        _homingOriginAtSwitch = false;
         _settings.Clear();
         _unitsKnown = false;
         _modeSwitchIncomplete = false;
@@ -971,22 +1028,33 @@ public sealed partial class GrblController : IAsyncDisposable
 
     private void OnFault(Exception ex) => _ = TerminateAsync($"Serial connection lost: {ex.Message}. Reconnect before continuing.", false);
 
-    private async Task TerminateAsync(string message, bool sendReset)
+    private async Task TerminateAsync(string message, bool sendReset, bool immediate = false, bool stopJob = false)
     {
+        bool requestHold = false;
+        bool stoppedFile = false;
         CancellationTokenSource? session = null;
         Task? previousTermination;
         TaskCompletionSource<bool>? completion = null;
         lock (_sync)
         {
             previousTermination = _terminating ? _terminationCompletion!.Task : null;
+            if (previousTermination is not null && immediate)
+            {
+                _bypassStoppingHold = true;
+                _stoppingHold?.TrySetResult(false);
+            }
             if (previousTermination is null)
             {
+                if (stopJob && !immediate && !_job.IsActive) return;
+                _bypassStoppingHold = immediate;
                 // A file may already have filled GRBL's planner. Closing serial alone
                 // does not stop those moves; abort the planner before releasing it.
                 if (_jobRun is not null && (_job.IsActive || _jobRun.HasDispatched))
                 {
+                    stoppedFile = true;
                     sendReset = true;
-                    if (_job.IsActive) _job = _job with { State = GCodeJobState.Failed, Message = message };
+                    requestHold = !immediate && _jobRun.HasDispatched && _state != "Alarm";
+                    if (_job.IsActive) _job = _job with { State = stopJob ? GCodeJobState.Stopped : GCodeJobState.Failed, Message = message };
                     _jobRun = null;
                 }
                 completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -997,6 +1065,7 @@ public sealed partial class GrblController : IAsyncDisposable
                 ++_generation;
                 session = _session;
                 _pending?.Completion.TrySetCanceled();
+                while (_streamResponses.TryDequeue(out var streamed)) streamed.Completion.TrySetCanceled();
                 _pending = null;
                 foreach (var waiter in _statusWaiters) waiter.TrySetCanceled();
                 _statusWaiters.Clear();
@@ -1016,6 +1085,11 @@ public sealed partial class GrblController : IAsyncDisposable
         {
             if (sendReset && _transport.IsOpen)
             {
+                if (requestHold)
+                {
+                    bool held = await HoldBeforeResetAsync().ConfigureAwait(false);
+                    message += held ? " Feed hold confirmed before reset." : " Feed hold was not confirmed. Reset may have lost position and raised ALARM:3.";
+                }
                 WriteLog("> [Software stop / Ctrl-X reset]");
                 // Bypass both the acknowledged-command queue and the operation
                 // gate. Cancelled session writes release the short write lock.
@@ -1023,10 +1097,10 @@ public sealed partial class GrblController : IAsyncDisposable
                 try { await WriteBytesAsync([0x18], deadline.Token).ConfigureAwait(false); }
                 catch (Exception ex)
                 {
-                    message = $"Software stop delivery could not be confirmed: {ex.Message}. Use the physical emergency stop. Connection closed.";
+                    message = $"Software stop delivery could not be confirmed: {ex.Message}. Queued motion may continue. Use the physical emergency stop. Connection closed.";
                 }
             }
-            else if (sendReset) message = "No active serial connection; software stop could not be sent. Use the physical emergency stop if the machine is moving.";
+            else if (sendReset) message = "No active serial connection. Queued motion may continue. Use the physical emergency stop if the machine is moving.";
             await _transport.CloseAsync().ConfigureAwait(false);
         }
         catch (Exception ex) { message += $" Serial-port close failed: {ex.Message}"; }
@@ -1035,12 +1109,40 @@ public sealed partial class GrblController : IAsyncDisposable
             lock (_sync)
             {
                 _message = message;
+                if (stoppedFile && _job.State is GCodeJobState.Stopped or GCodeJobState.Failed)
+                    _job = _job with { Message = _job.State == GCodeJobState.Stopped || message.StartsWith(_job.Message, StringComparison.Ordinal)
+                        ? message : _job.Message + " " + message };
                 _busy = _terminating = false;
             }
             WriteLog(message);
             Changed();
             completion!.TrySetResult(true);
         }
+    }
+
+    private async Task<bool> HoldBeforeResetAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            WriteLog("> [Job stop / feed hold]");
+            await WriteBytesAsync([(byte)'!'], deadline.Token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (_bypassStoppingHold) return false;
+                _stoppingHold = held;
+            }
+            while (!held.Task.IsCompleted)
+            {
+                await WriteBytesAsync([(byte)'?'], deadline.Token).ConfigureAwait(false);
+                await Task.WhenAny(held.Task, Task.Delay(100, deadline.Token)).ConfigureAwait(false);
+                deadline.Token.ThrowIfCancellationRequested();
+            }
+            return await held.Task.ConfigureAwait(false);
+        }
+        catch (Exception ex) { WriteLog($"Feed hold could not be confirmed: {ex.Message}"); return false; }
+        finally { lock (_sync) _stoppingHold = null; }
     }
 
     private void SetMessage(string message) { lock (_sync) _message = message; Changed(); }

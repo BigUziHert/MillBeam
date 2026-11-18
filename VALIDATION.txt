@@ -551,6 +551,491 @@ The ICO contains 32-bit 16, 20, 24, 32, 40, 48, 64, 128 and 256 pixel frames.
 It is embedded in the executable and loaded as the WPF Window.Icon. Native
 WM_GETICON checks confirm Windows receives both large and small window icons.
 
+LARGE-FILE VIEWER CACHE AND ORBIT FOCUS (12 OCTOBER 2026)
+The renderer now retains useful source-block caches when a complete fine cache
+exceeds its budget. Original segments remain the fallback for every uncached
+block. Fine-cache storage retains the existing 320,000-vertex limit. Jobs with
+a successful full cache keep their original close-up source fallback instead
+of paying for additional partial preparation. Partial cut paths
+subtract model-space error from the screen-space tolerance. Rapid points, dash
+phase, source endpoints, culling margins and bitmap dimensions are preserved.
+
+Pan/zoom followed immediately by orbit now resolves the exact source focus on
+the rendering worker without first rasterizing an unrotated intermediate view.
+Queued pointer deltas retain their original gain. Focus work is canceled or
+replaced on camera changes, pan switching, fit, program replacement and unload.
+Path, grid and overlays continue to use the same published camera.
+
+Validation used the supplied 26,112,848-byte Finishing.nc (1,522,156 segments,
+8.08 hours), another 31,948,521-byte finishing file (1,864,897 segments, 9.72
+hours), and a generated 57,250,096-byte, 3,000,000-segment relief raster lasting
+25.14 hours at F400. The latter has 2,000 serpentine rows with 1,500 points per
+row, 0.2 mm X spacing and 0.1 mm Y spacing across 299.8 by 199.9 mm. A mixed
+cut/rapid fixture also exercises stroke transitions and rapid dash continuity.
+Original files were read only. All tests were offline or used the simulator.
+
+Release build succeeds without warnings. Core tests: 78 passed. Performance
+and camera assertions: 249 passed across the three large fixtures and the
+existing two-million-segment stress case. Portable-build job UI assertions:
+1,943 passed. These include centered pivot, full 360-degree orbit at normal
+and maximum zoom, original interaction speeds, cursor-following zoom, zoom
+limits, synchronized grid/overlays, continuous input and early release/re-drag.
+
+Against the original HEAD worker on the same machine and fixed camera, warmed
+normal ISO frame work changed from 94.58 to 67.28 ms for supplied Finishing,
+92.10 to 78.01 ms for the other finishing file, and remained about 40 ms for the
+25-hour relief. These are worker completion timings, not displayed FPS.
+The first interactive cache preparation for the two finishing files adds
+45.99/84.26 ms and 10.53/13.39 MiB of allocations once. Warm allocation changes
+from 2.753 to 2.769 MiB per frame. This setup cost is a measured tradeoff;
+close views and already-efficient paths are not claimed as general speedups.
+
+All 44 fixed-camera focus results, reported error bounds and bitmap dimensions
+match the baseline. All 44 rapid images and 40 cut images are pixel-identical.
+Each of the four changed cut images has lower mean alpha error against a
+reference rendering of unsimplified source geometry at the same resolution.
+Representative changed images were also visually inspected. This reference is
+supporting accuracy evidence, not a comprehensive perceptual quality metric.
+Interactive 640x448 and detailed 1000x700 buffers for the test viewport remain
+unchanged; the existing softer interactive preview has not been reduced further.
+
+Full worker timings, first-use costs, minor variations, memory samples, PNGs,
+reference comparisons and harness sources are retained under
+ui-test-results/implementation-20261012/worker/. The authoritative final worker
+run is after-no-close-regression-results; earlier candidate runs are excluded. Tests
+caught and fixed cache loss when zooming back out, and repeated rebuilding of
+still-compatible partial caches after a small coarser zoom. An extra close-up
+cache pass with no warmed benefit on the 25-hour fixture was removed: first
+25x frame work is 57.09 to 59.17 ms and warmed work 20.61 to 20.76 ms, with
+identical allocations and images. All 47 worker geometry/cache checks pass.
+
+Live rendering capture uses PresentMon display events separately from unique
+toolpath OnRender submissions. For the supplied finishing file, normal orbit
+displayed application-surface cadence was 44.94 to 47.30 Hz. Warmed unique path
+submissions, excluding the first second in both runs, changed from 10.48 to
+15.98 per second. Dispatch-to-requested-view OnRender p95 was 189.50 to 138.05
+ms. The other finishing file changed from 46.90 to 47.30 displayed surface Hz,
+10.97 to 13.98 warmed path submissions/s, and 188.81 to 145.60 ms p95.
+
+For supplied/other finishing files, first rotated path OnRender after a pan
+changed from 176.23/174.32 to 63.39/71.29 ms; after cursor-centered zoom it
+changed from 84.29/89.45 to 28.34/29.44 ms. No intermediate unrotated toolpath
+was published in the final transitions. These timings are synthetic dispatcher
+input to OnRender, not physical mouse-to-screen latency. OnRender versions are
+not correlated with ETW display-image identity, so path submissions/s must not
+be presented as actual displayed toolpath FPS.
+
+The finishing-file live results are in implementation-20261012/live-final;
+the corrected 25-hour live retest is in live-stress-final. The latter runs the
+stress fixture alone, so its cold JIT/import and process peak memory are not
+directly comparable to the earlier three-fixture session. The final worker
+harness keeps the original fixture order for setup/memory comparisons. The
+earlier implementation-20261012/live candidate exposed a repeated-cache-build
+regression and is excluded from final results. The superseded stress section
+of live-final is also excluded. Full per-scenario CPU, allocation, latency,
+cadence, long-gap context and memory samples remain in these evidence folders.
+
+The corrected 25-hour live retest showed 37.32 to 38.79 close-orbit path
+submissions/s, 73.31 to 75.58 displayed surface events/s, and 33.91 to 32.95 ms
+dispatch-to-requested-view OnRender p95. Its pan/zoom-to-first-rotation OnRender
+times changed from 80.73/56.52 to 44.34/27.22 ms. Warm normal-orbit latency was
+effectively unchanged (75.32 to 76.15 ms p95). Small differences in these single
+runs are not treated as statistically established speedups.
+
+The maximum measured input-priority dispatcher queue delay across the retained
+final scenarios was 1.02 ms. Roughly 0.6-second displayed-surface gaps at the
+upper zoom limit contained repeated no-op inputs; the next view-changing input
+arrived only about 9 ms before the next display event. These are not reported
+as rendering stalls. Faster path delivery allocates more existing bitmap
+buffers per second (for example 35.65 to 51.42 MiB/s during supplied-file normal
+orbit), despite nearly unchanged per-frame allocations. Retained managed
+memory after each live fixture was approximately 217/266/441 MB. The isolated
+stress run's peak cannot establish a reduction in session-wide memory usage.
+The two original finishing-file SHA-256 hashes still match the pre-review files.
+
+PREVIEW SLIDER AND RETAINED GPU VIEWER (2026-10-12)
+
+The preview slider now uses WPF move-to-point seeking. Its normalized 0..1
+range previously inherited a LargeChange of 1, so a track click paged directly
+to an endpoint instead of the clicked time. Regression checks cover seeking
+in both directions and retaining the existing playback/timeline behavior.
+
+Large toolpaths (30,000 segments and above) now retain their original cutting
+segments in a native Direct3D9Ex buffer. Camera changes update projection
+constants instead of reprojecting, reducing and rasterizing every cut on the
+CPU. The GPU uses full physical viewport resolution during movement and at
+rest, the original stroke coverage/color, and maximum-coverage blending at
+overlaps. Conservative bounds reject only source blocks wholly outside the
+viewport; segments crossing the viewport and edge antialiasing remain visible.
+Double-precision source coordinates, parsing and machining are unchanged.
+Views exceeding the conservative 0.05-logical-pixel GPU coordinate error bound
+use the existing double-precision CPU path. Missing native support, lost devices
+and GPU allocation failures also use that existing renderer.
+
+Rendering is scheduled once per WPF composition timestamp, with nonblocking
+D3DImage acquisition and no idle rendering subscription. GPU geometry uploads
+and source-accurate orbit-focus selection run in the background. The grid and
+overlays use the same published camera as the toolpath. Native profiling queries
+do not wait for the GPU; blocking pixel readback exists only in diagnostics.
+
+The retained native implementation was profiled before selection. Instancing
+millions of tiny quads took 13.06/16.05/27.14 ms per completed normal-view frame
+on the supplied Finishing, other finishing file, and three-million-segment
+25.14-hour fixture. Expanded immutable quads with conservative block culling
+take 0.574/0.709/1.065 ms respectively; the stress fixture's close view takes
+0.211 ms. These are completed native frame timings, NOT displayed FPS. No
+claim of 60 or 240 displayed FPS follows from these measurements alone.
+
+All six large native comparison images (three fixtures at normal and 25x zoom)
+are byte-identical before/after this native storage/culling optimization.
+The GPU also has 28 small reference-raster checks covering clipping, crossings,
+overlaps, degenerate projections and subpixel alignment. Differences against
+the unsimplified CPU reference are at most 1/255 alpha in those checks. Native
+quality evidence, source snapshots and profiling results are under
+ui-test-results/high-refresh-20261012/native-quality/.
+
+The memory tradeoff is explicit: GPU geometry uses 128 bytes per cutting
+segment, plus a shared 196,608-byte index buffer. The three-million-segment
+fixture retains a 384,000,000-byte vertex buffer. In the isolated native test,
+NVIDIA memory use rose about 375 MiB and process private memory rose from
+583,553,024 to 1,014,616,064 bytes (about 411 MiB, including driver allocations).
+Peak working set was 1,023,311,872 bytes. The measured upload took 51.7 ms on a
+background thread. This is a deliberate memory-for-interaction-speed tradeoff,
+not a memory reduction. Allocation failure preserves the existing CPU fallback.
+
+Displayed-frame validation used a frozen CPU baseline that already includes the
+partial-cache and focus-only fixes, then the retained GPU implementation. The
+viewer was 1000x700 physical pixels at 96 DPI on an RTX 4090 and 239-Hz desktop.
+Three complete live trajectories covered continuous 60/240-Hz orbit, reversals,
+pan, cursor-centered zoom, pan/zoom followed by orbit, normal/25x/top views,
+zoom limits and playback. No source file or connected hardware was modified.
+
+The display measurement decoded camera/render identities from actual composed
+desktop pixels using DXGI desktop duplication. For GPU measurements the identity
+was written into the native cut surface itself, after its geometry; a WPF redraw
+alone therefore could not count as a new toolpath frame. The CPU baseline tag
+accompanied its immutable path bitmap. The final capture contained 46,580 desktop
+images, all with valid identities, zero accumulated dropped images and zero
+access-loss events. This measures desktop composition, not physical panel/photon
+latency. The diagnostic tag is absent from production.
+
+Actual distinct displayed toolpath frames/sec (CPU -> GPU):
+                                  Finishing       Roses          3M/25.14h
+  Normal view, 60-Hz input         14.3 -> 57.0     13.0 -> 59.3   24.7 -> 59.0
+  Normal view, 240-Hz input        22.3 -> 210.0    19.0 -> 176.7  25.3 -> 101.4
+  25x ISO, 60-Hz input             33.3 -> 60.0     36.7 -> 60.0   48.7 -> 60.0
+  25x ISO, 240-Hz input            44.3 -> 226.7    44.3 -> 211.3  60.3 -> 239.3
+  Minimum zoom, 240-Hz input       44.7 -> 91.6     38.3 -> 92.0   29.7 -> 70.7
+The 60-Hz normal phases include initial focus acquisition. These results support
+substantially higher displayed cadence, but do not establish universal 240 FPS.
+At the heaviest minimum-zoom phases, actual processed input was 197-208 calls/sec
+despite a 240-Hz target; the three-million-segment normal phase served 231/sec.
+
+Input enqueue to visible-path latency includes dispatcher waiting. Its p95 at
+normal 60-Hz orbit was 204.2/219.4/94.4 -> 9.7/7.1/10.3 ms (same file order).
+At normal 240-Hz orbit it was 146.6/159.3/105.3 -> 20.1/23.5/32.1 ms. Pan/zoom
+followed by orbit displayed about 62.5-62.9 new paths/sec at 62.5-Hz input, with
+7.6-9.8 ms enqueue-to-visible p95. First visible rotation after those transitions
+took 7.2-13.3 ms. The first normal drag still took 162.8 ms on Finishing, versus
+260.6 ms in the CPU baseline; Roses improved 304.8 -> 27.6 ms and the stress
+fixture 135.5 -> 39.3 ms. Focus-pending inputs are reported by this first-rotation
+metric rather than silently treated as ordinary warmed input latency.
+
+The longest interval between displayed frames during continuous orbit was
+41.8 ms; the worst changing-input enqueue-to-visible latency was 51.3 ms. A
+387.6-ms interval in one zoom phase included 24 requests already clamped at the
+zoom limit: every input that actually changed that camera became visible within
+8.5 ms. Such no-op intervals are not evidence of rendering stalls. The largest
+dispatcher queue p95 was 23.1 ms at minimum zoom/240-Hz input. At normal 240-Hz
+input it was 0.24/0.26/0.22 -> 2.34/11.03/19.05 ms: GPU presentation still adds
+some UI scheduling pressure at high input rates, even though visible latency is
+much lower. This remaining limitation is not hidden by native submission timing.
+
+Normal 240-Hz allocation rates were 84.3/75.1/92.5 -> 38.3/37.6/28.8 MiB/sec;
+process CPU use was 1.75/1.93/1.93 -> 0.79/0.89/0.62 fully occupied cores.
+These include diagnostic input/camera logging on both sides. Warm native GPU
+duration p50/p95 was 0.510/1.230, 0.667/1.347 and 0.986/1.932 ms respectively;
+these are sampled GPU durations, separately labeled from displayed cadence.
+
+Cold post-parse time to the first actual displayed path was 589.3/371.0/351.4
+-> 308.4/237.2/350.5 ms. Total read/parse/first-display time was
+1255.9/1041.4/1505.0 -> 1344.2/903.6/1535.1 ms. These are individual cold runs;
+Finishing parse itself varied 666.6 -> 1035.8 ms, so no import-speed claim follows.
+Cold frame identification excludes empty/previous-program stamps and requires a
+nonempty rendered path published after parsing. Warm results above are separate.
+
+After collection, retained managed memory was 208.4/256.2/426.4 ->
+205.9/254.4/418.7 MiB. Retained process working set was 556.8/575.3/873.7 ->
+509.1/754.9/1202.4 MiB, and private memory 594.9/617.7/872.8 ->
+581.2/726.2/1168.2 MiB. Through the final fixture, cumulative peak working set
+was 1545.9 -> 1392.5 MiB and peak private memory 1767.6 -> 1707.6 MiB. These
+session peaks do not negate the larger retained native/GPU memory footprint.
+
+Authoritative evidence is under ui-test-results/high-refresh-20261012/:
+  baseline-live/; gpu-expanded-final-live/; final-validation-summary.txt
+  gpu-expanded-final/source-sha256.json (complete production-source manifest)
+  gpu-expanded-final/source/ and native/original-ToolpathGpu.cpp (frozen sources)
+  analyze_stamp.py; compare-live.py; Run-SurfaceProbe.ps1; capture/
+Selected production SHA-256 identities for the measured snapshot:
+  ToolpathViewer.cs
+    83ae3bdb02e478a8505ce5e67475e71e1a9cb0b1b8502e1fb8dbf7e42a163ddc
+  ToolpathViewer.Gpu.cs
+    ef1a0fd0086db884bdd6f708ff770af8b0bc914a94823daec8e9cca18fe12b5e
+  ToolpathGpuRenderer.cs
+    0b0da0de22d3c780e3e811c87c9c84deccc3c5cf6f811203d6632dd70a95c6d2
+  Native/ToolpathGpu.cpp
+    db02d17a3e1cce0f5fbb2123fed89d561b5b31bc198cf4b261fb53800c186add
+Rejected intermediate GPU implementations remain recorded. Two attempted capture
+runs occurred after the display's 15-minute idle timeout and are explicitly
+labeled INVALID-MEASUREMENT.txt; they were not used as FPS evidence. Real input
+restored desktop capture, and a diagnostic process-lifetime display-awake request
+kept the final run active without changing the user's power plan.
+
+An additional generated rapid-heavy probe exposed a synchronous UI raster in
+the first GPU candidate. It has 100,000 segments (50,000 cuts and 50,000 rapid
+moves), with separate cases for 1.45-mm pocket traverses and 300-mm pass returns,
+at 1000x700 and 1x/25x zoom. Normal-view raster/publication took about 29.9 ms
+for short traverses during warmup (later about 10.8 ms), and 472.6 ms for long
+returns (625.5 ms maximum). This measured candidate defect was fixed before
+packaging: projection, reduction, dash rasterization and pixel conversion now
+run on a worker, retaining reusable buffers. Only bitmap publication remains
+on the UI thread: measured medians 0.065/0.080 ms, p95 at most 0.107 ms.
+
+One preparation runs at a time while input coalesces to the latest desired
+camera. Its completed rapid image, GPU cuts, grid and overlays publish for the
+same camera. Focus/resize/program invalidation cancels obsolete work; ordinary
+continuous input does not repeatedly cancel all progress. Dash placement,
+coverage and full-resolution pixels are unchanged. The extreme long-return
+case still needs about 456 ms of background raster work; responsive input is
+improved, but 60 FPS is not claimed for that constructed case. Evidence:
+high-refresh-20261012/rapid-profile/{baseline,split}.json. The three actual-FPS
+fixtures contain no rapids; source comparison confirms that the final change
+leaves their render path unchanged. Applying the measured cadence to that final
+source is an inference from this comparison, not a second full live capture.
+The final source differs from the measured snapshot only
+in this rapid-specific scheduling path and related validation/lifecycle code.
+
+Release performance/camera checks passed 285 assertions across both supplied
+finishing files, the generated 25.14-hour carve and the existing two-million-
+segment stress case (ui-test-results/gpu-final-performance). Tests wait for
+source-focus completion before checking exact pointer gain and pivot; they
+still require multiple synchronized frames during uninterrupted input and
+preserve all camera, zoom-limit, source-depth and overlay assertions. Core
+tests passed 78 assertions, and job UI checks passed 1,953 assertions. The
+two original finishing-file SHA-256 hashes remain unchanged.
+
+The final self-contained release/gcode-workspace-v15/MillBeam.exe passed all
+47 GPU integration checks (including 11 asynchronous rapid checks) and all
+1,953 job UI checks. Its bundled entry assembly and extracted native DLL were
+verified; the native hash matches the RID build and no DLL sidecar is required.
+Evidence: ui-test-results/gpu-final-portable/{gpu,job-ui}. A separate real mouse
+check on this executable clicked the preview at 75.8%, then 27.5%; the thumb,
+timeline and marker sought to each clicked location. The app stayed disconnected.
+The portable build is 72,752,411 bytes; its SHA-256 is
+25097661D9D60F99A1ECAE04EDA254D9CDAB898BC0DFE7CCDCE1492D9E5E4D41.
+
+TOP/BOTTOM SIDEWAYS ORBIT - 2026-10-12
+The v15 executable reproduced the reported polar-view defect: a 100-pixel
+horizontal drag changed the viewing direction by effectively zero degrees at
+Top and Bottom (less than 1e-15 degrees), even though the heading field changed.
+World-Z yaw was rotating around the viewing direction. The corrected camera
+chooses a perpendicular orbit axis at the pole and retains that frame through
+subsequent input and releases. Selecting an aligned cube view restores the
+default frame. Ordinary yaw, vertical pole crossings, explicit roll and pointer
+gain are unchanged. Pending source-focus input advances the same small camera
+state per event, preserving event order without allocating an input queue.
+
+The same measured 100-pixel drag now changes the viewing direction by
+16.114437988 degrees at normal zoom and 5.438622821 degrees at 25x, in both
+horizontal directions from both poles. Evidence, including the exact v15
+baseline, is in ui-test-results/polar-orbit-20261012/{before,after}.
+The new targeted suite passed 106 assertions with GPU rendering required:
+full sideways turns, reversal, roll, both poles, normal/max zoom, ordered
+pending-focus input, release/re-drag, focus-query replacement after zoom,
+centered pivot, synchronized grid/marker and cursor-centered zoom. Its source
+run is recorded in polar-orbit-20261012/after-targeted-final.
+
+The self-contained release/gcode-workspace-v16/MillBeam.exe passed all 402
+performance/camera assertions, including those 106 new polar checks and the
+existing GPU/rapid checks. The suite used both supplied finishing files, the
+three-million-segment 25.14-hour fixture and the existing two-million-segment
+raster stress case. Evidence: polar-orbit-20261012/portable-performance.
+The same executable passed all 1,953 job UI assertions; evidence is in
+polar-orbit-20261012/portable-job-ui. A real mouse check loaded the example
+while disconnected, selected Top, dragged 300 pixels horizontally to expose
+the Left face, then reversed 600 pixels through Top to expose the Right face.
+Only the test instance was closed afterward. Both supplied finishing-file
+SHA-256 hashes remain unchanged.
+
+The v16 portable is 72,758,146 bytes; its SHA-256 is
+E07F20E8C93AC422233B279E1608BF6433E494C35AC5ED28EB300CD25B382614.
+
+This camera fix does not change geometry, simplification, resolution, renderer
+quality or the preview slider fix. The earlier displayed-FPS measurements
+describe the recorded v15 rendering implementation; no new FPS claim is made
+from these camera correctness checks.
+
+FUSION POWERMILL TRACKBALL - 2026-10-12
+The user's local Fusion MCP endpoint was connected and its active Cutting Board
+document inspected. Fusion used the PowerMill mouse preset. The first comparison
+explicitly activated the named TrackballOrbitCommand; it did not establish the
+behavior of an actual held-middle-button gesture. The user selected matching camera
+movement while keeping MillBeam's mouse buttons. Camera-only scripts selected
+controlled starting views; actual native viewport drags supplied the measured
+movement. No design geometry, preferences, document files or machining state
+were changed. The exact original camera was restored afterward; Cutting Board
+remained unmodified, and the other open document's existing modified state was
+preserved.
+
+At a 1200 x 433 viewport, horizontal strokes of 25, 100 and 150 pixels near the
+center, and 100-pixel strokes above/below it, fitted a virtual sphere with radius
+216 pixels. A 300-pixel stroke beyond its spherical portion distinguished the
+sphere-plus-hyperbola projection from a clamped hemisphere or planar model.
+The full right/up/direction basis, including roll, matched the fitted model to
+floating-point precision. A further 220-pixel stroke was held out for validation.
+The radius remained 216 at 4x zoom. The measured normal-view sphere center was
+(639.42212583, 206.26591151), following Fusion's selected model pivot; MillBeam
+deliberately retains its required viewport-centered pivot and source-path depth.
+Raw probes (including explicitly invalid/no-motion attempts) are stored in
+ui-test-results/fusion-navigation-20261012/fusion-measurements.json.
+
+MillBeam now projects the mouse-down/current positions onto the same spherical
+center and hyperbolic edge, then applies the shortest end-to-start quaternion
+to the captured camera basis. This replaces v16's fixed frame and Euler angles.
+The orientation is evaluated from the original grab point, making reversal
+independent of event subdivision; edge drags can roll, and Top/Bottom have no
+special pole clamp. Full turns use repeated grabs; a finite
+straight center drag no longer represents unlimited turntable revolutions.
+Orbit sensitivity is independent of zoom, intentionally superseding v16's
+zoom-dependent gain to match the measured Fusion behavior. Pending source-focus
+work keeps a bounded desired orientation across input, release and re-drag.
+
+Existing mouse bindings, pan, cursor-centered wheel zoom, zoom limits, source
+focus, grid/overlays, slider click-to-seek and GPU rendering are retained. Two
+additional pan probes lost foreground during input and were excluded; they do
+not establish a pan defect or justify changing its existing pixel mapping.
+No new displayed-FPS claim is made from camera correctness checks. The earlier
+v15 cadence measurements remain evidence for the unchanged rendering path,
+not a measurement of this exact executable under Fusion-style pointer input.
+
+The final self-contained release/gcode-workspace-v17/MillBeam.exe passed 413
+performance/camera assertions, including 116 polar/trackball assertions and all
+seven captured native Fusion orientations (basis error below 1e-9). Coverage
+includes actual pointer re-grabs through full turns at both poles, edge roll,
+curved reversal, subdivided input, resize during a grab, source-focus query
+replacement, normal/maximum zoom, cursor anchors and synchronized overlays.
+The same exact executable passed all 1,953 job UI assertions, including the
+existing slider seek and playback checks. Both supplied finishing files, the
+3,000,000-segment 25.1438-hour fixture and the existing 2,000,000-segment raster
+were exercised. Drag-frame PNGs retain full toolpath detail. Evidence:
+fusion-navigation-20261012/portable-performance and portable-job-ui.
+
+Separate source runs passed 17 source-focus and 47 GPU/rapid assertions. The
+portable extracted native DLL hash matches the RID build and prior v16 native
+renderer: 6DD8D160BF62C3E956C0E518A98F0C1FF468692FBE0B72F6A14132FF97152B67.
+Both original finishing-file hashes remain unchanged. The v17 portable is
+72,759,008 bytes; its SHA-256 is
+0303135417B5985BA4ED45C799BDA369017AE4B71E190F3835CD036CCCCEAD3E.
+
+Relevant Autodesk navigation references:
+https://help.autodesk.com/cloudhelp/ENU/Fusion-GetStarted/files/GUID-878489CD-3A23-4303-8450-C2F4F8E410B1.htm
+https://help.autodesk.com/cloudhelp/2022/ENU/PWRM-ReferenceHelp/files/GUID-34A5952D-F820-43F3-A97B-C5B11F7A268A.htm
+
+ACTUAL FUSION MIDDLE-BUTTON COMPARISON - 2026-10-12
+The previously open MillBeam window was v16, whose orbit implementation predates
+the v17 trackball. A new v17 instance was opened; the user tried its example and
+explicitly confirmed "Matches now" for the desired Top-view movement. No further
+production camera change was made after that acceptance.
+
+The user also performed a real Fusion middle-button left/right gesture from Top,
+confirming the button remained held continuously. Direct camera polling recovered
+295 samples before a bridge response interruption; this is camera-state sampling,
+not displayed-FPS measurement. Samples 54-264 reported TrackballOrbitCommand,
+bracketed by SelectCommand, verifying the actual shortcut's command identity.
+All samples used a 1200 x 433 viewport. Camera poses fit the model-bounds-center
+pivot (14.60549987, 5.85291448, 0.9525), with residual below 5.5e-14 world units.
+Fusion was returned to Top and the Cutting Board document remained unmodified.
+
+Limitation: the continuous native trajectory contains accumulated rotations that
+are inconsistent with a single fixed mouse-down shortest-quaternion rotation.
+This supports a difference in how Fusion accumulates motion along a curved path;
+it does not establish the exact algorithm or pixel gain without cursor samples.
+The prior straight-stroke fixtures and the user's accepted v17 feel therefore
+must not be described as proof of identical behavior for every possible gesture.
+The remaining algorithm is a profiling question, not a justification for an
+untested change to the accepted controller. Transient event listeners were
+removed before direct polling, and no recording process remains running.
+Evidence: ui-test-results/fusion-middle-orbit-20261012/
+  live-middle-gesture-partial.json; acceptance.json; initial-camera.json.
+
+V18 PREVIEW SPEEDS AND INTERACTION PERFORMANCE - 2026-10-12
+Added 64x and 128x to the existing preview ladder, retaining elapsed-time
+advancement, default 1x, slider behavior, and automatic pause at completion.
+The accepted v17 Fusion-style camera controller is unchanged.
+
+The user's open v17 window contained Butterfly V2.nc: 5,385,768 bytes,
+297,889 commands, 297,880 segments (only 3 rapids), estimated 1.571 hours.
+Its rapid layer spent a median 7.847 ms per frame converting coverage to color
+at 2200 x 1100. Exact premultiplied BGRA lookup plus vectorized empty-block
+clearing reduced that live median to 0.295 ms. Every output pixel is still
+overwritten; reference checks cover all alpha values, partial blocks, dense
+coverage, clipping, dashed paths, and erasing reused buffers.
+
+Bounded frozen text drawings and one exact view-cube drawing remove repeated
+glyph/geometry construction. Keys include camera basis, bounds, hover/drag
+state, DPI and culture. Text positioning and hover hit testing are preserved.
+Full overlay image comparisons and 26 text / 84 cube checks found no pixel
+differences. No geometry, simplification error, rendering resolution, native
+shader, grid, camera gain, or frame-publication synchronization was changed.
+
+Measured displayed cadence: foreground 2200 x 1100 at 96 DPI on the 239 Hz
+desktop, Ryzen 7800X3D / RTX 4090, continuous 240-Hz dispatched input.
+CRC-stamped native surfaces were counted in actual composed desktop updates;
+requested redraws were not counted as frames. Normal view before -> after:
+  Butterfly orbit: 74.2 -> 102.7 FPS; pan: 80.0 -> 112.7 FPS.
+  Butterfly pan queued-input p95: 42.0 -> 27.4 ms; max frame gap 28.6 -> 17.1 ms.
+  Finishing (1,522,156 segments) orbit: 75.2 -> 89.1; pan: 83.3 -> 95.9 FPS.
+  Finishing pan allocations: 33.0 -> 7.0 MiB/s.
+  3 Roses (1,864,897 segments) orbit: 77.8 -> 87.8; pan: 78.0 -> 81.6 FPS.
+  Dense 25.14-hour / 3,000,000-segment stress: pan 63.2 -> 70.9 FPS.
+  Stress close orbit: 80.9 -> 89.7 FPS. Other stress gains were small or absent.
+The stress file is 57,250,096 bytes and 50.058 segments/mm2 in its XY bounds;
+it is a generated 2000 x 1500 relief raster, not a long dwell or slowed copy.
+Both supplied Finishing files and Butterfly were read only; hashes and full
+geometry statistics are in ui-test-results/review-20261012/fixture-statistics.json.
+
+Normal, maximum-close and minimum zoom each covered orbit, pan and rapid
+direction reversals; camera checks cover pan-then-orbit, zoom-then-orbit,
+continuous turns, centered pivot, cursor zoom and synchronized overlays.
+Cold app import/first display was measured separately. Butterfly stayed at
+about 412 ms. OS file caches were not flushed, and file order/JIT affect cold
+results; no import improvement is claimed. Retained memory is broadly unchanged.
+The evidence report includes allocations, CPU, peak/retained memory and all
+latency/frame-gap results, including regressions. A 240 FPS guarantee or a
+universal 60 FPS floor is not established. Butterfly minimum-pan latency and
+3 Roses normal-orbit latency did not improve consistently despite higher FPS.
+
+One candidate stress run lost foreground focus and is excluded; it was
+repeated. The repeated stress normal phase may overlap a 1.34-second isolated
+build/check, so its small normal-orbit difference is not used as a finding.
+Some baseline phases missed individual desktop capture updates; the CSV flags
+these lower-bound FPS values. Latency excludes mouse-driver and physical-panel
+response. Results are short controlled runs, not a hardware-wide guarantee.
+WPF thread CPU suggests a remaining interop cost but no stack profile was
+obtained: WPR lacked OS profiling privilege. Surface pooling, alternate frame
+scheduling, clipping bypass and grid caching lacked consistent benefit and
+were not promoted. An early native-flush hypothesis was prepared, not promoted.
+
+The exact self-contained release/gcode-workspace-v18/MillBeam.exe passed 569
+performance/rendering assertions and 1,961 job UI assertions, including 64x,
+128x, end clamping, GPU rendering, rapid synchronization and all camera checks.
+These tests connected no physical hardware. Evidence:
+  ui-test-results/v18-final/{portable-performance,portable-job-ui}
+  ui-test-results/high-refresh-20261012/{final-review.txt,final-comparison.csv}
+  ui-test-results/v18-rapid-profile/zero-block-comparison.json
+  ui-test-results/high-refresh-20261012/v18-overlay-profile/
+v18 SHA256: AD2C76F682D9AD9AB6442691400E7E5BA6F0AC652A6803B6664797678AF18E57.
+
 LIMITATIONS
 Development tests did not open a physical serial port or move the user's CNC. Actual hardware
 communication, physical stopping response, homing configuration, acceleration
@@ -568,3 +1053,337 @@ Run the portable executable against its simulator:
   MillBeam.exe --smoke-test C:\path\to\test-results
   MillBeam.exe --shutdown-test C:\path\to\shutdown-results
   MillBeam.exe --update-ui-test C:\path\to\update-window-results
+
+FUSION NAVIGATION AND EXTREME-GEOMETRY VALIDATION — 2026-10-12 LOCAL
+
+Built release/gcode-workspace-v19/MillBeam.exe as a self-contained win-x64
+portable. Existing uncommitted work was preserved. No commit, push, installation
+or release upload was performed. SHA256:
+5F8EF975DA5B06468D6ADAB1546F1854F1F2EF41020A83F9CB329445D567DF01
+
+Connected to the user's Fusion MCP endpoint and inspected native wheel, pan and
+orbit behavior. Original document camera restored; Fusion reported modified=false.
+Observed one inward wheel notch changes orthographic extent by 0.9, outward by
+1.1, and one three-notch inward event by 0.7. MillBeam now applies the reciprocal
+extent factor at the cursor. Pan was checked at an API-established 100x close view.
+The separate 1,440-update Fusion API sweep is API refresh cost, not monitor FPS.
+Full interaction parity is not established. MillBeam still supports 0.12x–25x:
+raising the limit directly to 100x would exceed the existing GPU precision gate
+for the relief fixture and force CPU rendering. No precision gate was loosened.
+
+Rapid-heavy geometry now uses retained, bounded parallel raster buffers, preserves
+stroke boundaries and exact dash/coverage semantics, and safely joins cancellation.
+A conservative row traversal removes zero-coverage work. Hidden rapid work is
+skipped, and restored rapids publish only with the matching camera. Additional
+coverage buffers are capped at 64 MiB; two logical CPUs are reserved when possible.
+Native Direct3D create/upload/release now runs on its window's owning UI thread;
+managed conversion remains on a worker. Cold native upload can block the UI during
+loading and is distinct from steady navigation.
+
+The exact portable passed 513 rendering/performance assertions and 1,961 Job UI
+assertions, both exit 0. Focused CPU raster checks passed 47 groups, including
+86,472 isolated row-band cases, entered-worker cancellation and exact recovery.
+Nine original-versus-final fixture/view pixel hashes matched. The CPU-only weave
+benchmark (2M segments, 250k rapid strokes, 2184x1061, Ryzen 7800X3D) reduced normal
+rapid preparation from median 112.4366 ms to 19.2067 ms, an 82.9% reduction.
+
+Per the user's clarification, 24 hours means estimated machining duration, with
+shorter intensive viewer tests. Four workloads contain 2M–3M segments and estimate
+25.144–34.458 machining hours: corrugated relief, crossing weave, tessellated
+helices and the existing 3M-cut relief file. No controller or transport was created.
+
+Completed matched, gated offline endurance runs using the SAME portable binary:
+  Original serial rapids: 608.920 s, 12 cases, 126,248 inputs, 58,655 publications.
+  Optimized rapids:       600.204 s, 12 cases, 126,027 inputs, 63,813 publications.
+Each arm covered all four workloads three times, with 12 operations per case,
+2184x1061 at 96 DPI and requested 240-Hz input pacing. Native window inspection
+verified empty WPF composition before timing and visible GPU toolpaths after load.
+One first-fixture capture per arm may perturb that repetition. Earlier white-window
+runs are excluded from this comparison; internal bitmap captures alone were not
+accepted as proof of visible presentation.
+
+Representative weave median per-phase publication p95, original -> optimized:
+  Normal orbit: 146.35 -> 25.33 ms (82.7% lower).
+  Normal pan:   121.57 -> 24.22 ms (80.1% lower).
+  Close orbit:   25.05 -> 20.67 ms.
+  Minimum pan:   67.30 -> 17.22 ms.
+Across all 48 workload/operation groups, 25 improved, 14 worsened and 9 matched.
+Notable observed slower values: relief minimum-pan p95 8.72 -> 12.60 ms and
+close-pan 22.89 -> 26.50 ms; helical normal orbit 17.22 -> 20.67 ms. The relief
+fixture has zero rapids and therefore uses the same drawing path in both arms;
+these differences do not establish a causal regression from the rapid change.
+All results, actual input rates, skipped slots, focus timings and worst gaps are
+retained in the comparison CSV. No universal improvement is claimed.
+
+Sampled private-memory peaks were 1478.81 MiB original and 1441.50 MiB optimized;
+these are checkpoints, not allocation/transient maxima or proof of no leaks.
+Worst optimized publication gap was 184.11 ms, and an accepted cold focus query
+reached 120.41 ms. Further latency work remains. Synchronous input-handler p95
+was 0.033 ms in both runs; this excludes queue-to-display and physical input delay.
+Publication samples are dispatcher observations, not monitor FPS. Percentiles are
+logarithmic histogram estimates; the comparison uses medians across three phase
+repetitions, not pooled percentiles. Actual Hz/trajectories vary with backpressure.
+
+Evidence: ui-test-results/fusion-stress-20261012/
+  final-findings.txt; portable-verification.json
+  fusion-navigation.json; fusion-pan-analysis.json; fusion-camera-sweep.json
+  rapid-final-cpu/results/results.json; original-baseline-image-hashes.json
+  regression-owned/; job-ui-owned/
+  endurance-reference-gated/; endurance-optimized-gated/
+  endurance-gated-comparison.json; endurance-gated-comparison.csv
+Reproduce the stress run with scripts/viewer-endurance.ps1 and the documented
+-WaitForReady / -ReferenceRapids options. Use fresh output directories and verify
+actual native GPU presentation. Do not send synthetic stress fixtures to a machine.
+
+2026-10-13 — v20 remaining-stutter work and constrained-CPU validation
+Portable: release/gcode-workspace-v20/MillBeam.exe
+SHA256: 1FCB70A454EFA1742BB2C93A35B88FC57CE623868CE8F16D4ACA4556660C2712
+Preserved source: ui-test-results/stutter-20261013/v20-source (matches manifest).
+
+An immutable source-order focus hierarchy is built during GPU geometry preparation
+and reused by orbit picking and precision fallback. Exact source/tie behavior is
+preserved, with conservative numeric guards and overlap fallback. Fixed-camera
+CPU measurements improved in 38 of 40 views; two overlapping helix views were
+1.0% and 3.1% slower. The hierarchy uses about 3.34/5.01 MiB at 2M/3M segments.
+Rapid publication now acquires its bitmap with a zero-timeout lock before GPU
+cuts advance. Rapid-only workers no longer allocate unused cut coverage arrays.
+Dense rapid interaction uses a 640/960-pixel bitmap on <=2/<=4 logical CPUs, with
+full-DPI detail restored on release. This temporarily changes coverage sampling.
+
+The first adaptive endurance candidate failed a 90-second settle timeout while
+changing rapid resolution. Repeated cancellation woke a new waiter and starved
+the background worker completion. The final candidate cancels once, preserves
+the join waiter, and passes deterministic repeated-request/async recovery tests.
+That failed run is retained and excluded from all final performance comparisons.
+
+Final executable: 605 rendering assertions and 1,961 simulator Job-UI assertions
+passed. Two sequential same-binary 300-second GPU runs passed with a two-logical-
+processor affinity and .NET budget, 240 requested inputs/second, 2184x1061 at 1x
+DPI, four extreme 25-34-hour estimated toolpaths (2M-3M segments), six completed
+workloads and 72 phases per run. The comparison passed 40 provenance/integrity
+checks. Heavy-weave median repeated-phase publication p95, full -> adaptive:
+  ISO orbit: 156.25 -> 74.31 ms; ISO pan: 144.63 -> 73.89 ms;
+  cursor zoom: 154.56 -> 67.67 ms.
+Across 48 workload/phase groups: 28 improved, 5 matched, 15 had higher p95.
+Sampled private peaks increased from 1475.6 to 1624.1 MiB; these data do not prove
+an overall memory reduction. Exact full-resolution rapid layers returned after
+release. Background test telemetry kept UI snapshot maximum under 0.23 ms.
+
+A separate forced-software run passed all four workloads/48 phases in 125.44
+seconds. Its observed-publication p95 was 353.28 ms: functional fallback, but
+visibly slow for this extreme geometry. CPU constraints do not emulate a laptop's
+GPU, architecture, thermals or memory. Publication intervals are dispatcher
+observations, not display FPS or physical mouse latency. Different delivered
+input rates follow different tick-based trajectories; no blanket speedup claim.
+
+Reports: ui-test-results/stutter-20261013/v20-performance-findings.txt and
+comparison-v20-validated/. Portable folder includes PERFORMANCE.txt, source/build
+manifest, validation metadata and the complete paired-phase comparison CSV.
+An isolated GPU-rapid experiment is separate from this v20 executable; any later
+integration must be measured and validated as a new candidate.
+
+2026-10-13 — v21 retained travel rendering and remaining-stutter validation
+Portable: release/gcode-workspace-v21/MillBeam.exe
+SHA256: 8DB7DB6B1A1FBD2D77B62995541358227964CBC610FB47B2ADBBBCCDCE7F0B77
+Source: ui-test-results/stutter-20261013/v21-source, 65 hash-verified files.
+
+Dense independent travel strokes can now remain on the GPU during input instead
+of repainting a CPU bitmap on every camera change. Both native surfaces acquire
+zero-timeout locks before either advances, and publish a matching camera. Busy
+surfaces preserve the preceding coherent frame. Optional GPU failures discard
+both partial surfaces and retain GPU cuts plus CPU travel. Canceled exact CPU
+settlement cannot block renewed GPU movement or overwrite a newer camera.
+Mouse release restores the exact full-resolution CPU travel image.
+
+Admission is limited to 65,536–262,144 independent rapid strokes, a separate
+0.05-logical-pixel coordinate-error gate, 32,768 logical projected source length,
+and physical targets at most 4096 per side / 4,194,304 pixels. Known additional
+buffers are bounded to 64 MiB, including the relevant staging/resize allowance;
+opaque driver/device allocations are extra. Moving dash-edge pixels are an
+approximation; full settled bytes are tested against the legacy serial raster.
+Connected runs and unsupported hardware/cameras retain the existing CPU paths.
+
+Validation on this exact executable: 642 required-native rendering assertions
+passed, zero SKIPs; 1,961 Job UI assertions passed. Two sequential same-binary
+five-minute runs with two logical CPUs each passed six cases / 72 phases across
+26-hour corrugated cuts, 34.46-hour weave, 26.42-hour helices, and a 3-million-
+segment 25.14-hour relief file. All 53 paired evidence checks passed. Control
+used -CpuRapids, preserving v20 adaptive CPU travel; candidate enabled GPU travel.
+
+Median repeat-phase p95 publication intervals, control -> GPU:
+  Heavy-weave ISO orbit: 71.99 -> 26.01 ms (63.9% lower); mean 58.27 -> 10.29 ms.
+  ISO pan:              69.94 -> 26.23 ms (62.5% lower); mean 57.55 -> 10.75 ms.
+  Cursor zoom:          69.17 -> 21.63 ms (68.7% lower); mean 46.82 -> 8.24 ms.
+All 11 visible weave phase groups improved. Across all 48 groups, 25 had lower,
+3 equal, and 20 higher p95; eight increases exceeded 1 ms, largest 3.74 ms in a
+hidden-travel phase. Full comparisons and caveats are retained in the report.
+Every case restored exact CPU settled coverage where travel was present.
+
+Software fallback separately passed four cases / 48 phases in 126.33 seconds
+with two logical CPUs. Its p95 observed publication interval was 364.98 ms:
+functional, but extreme geometry is still slow without a supported GPU. Native
+normal-workspace import, mouse orbit, close wheel zoom, direction reversal,
+release, Fit and resize were also checked on a 28h 14m / 524,288-move fixture,
+while disconnected with no commands sent.
+
+Publication intervals are dispatcher observations, not monitor FPS or physical
+input latency. Sequential input-driven paths vary with delivered input rates;
+reported phase p95 values are approximate histogram measurements. Two-CPU
+constraints do not emulate the unspecified laptop. Sampled private peaks were
+1616.40 -> 1525.86 MiB, which does not prove lower transient or driver memory.
+Maximum interactive gaps and settlement delays remain; universal Fusion parity
+or stutter-free operation on unknown laptop hardware has not been established.
+
+Evidence: ui-test-results/stutter-20261013/v21-performance-findings.txt,
+comparison-v21-validated/, v21-rendering-04/, v21-job-ui/,
+v21-two-cpu-cpu-rapids/, v21-two-cpu-gpu-rapids/, v21-two-cpu-software/,
+and v21-manual-verification.json. Earlier failed fault-injection test setups
+are preserved as failed evidence; later strict checks actually reached the
+injected native failure and passed. No prior release or evidence was replaced.
+
+2026-10-13 — v22 fast rotation on Finishing.nc
+Portable: release/gcode-workspace-v22/MillBeam.exe
+SHA256: 8C6C23F3E95BEA47FCA549ABC97BA07759D3695D889B05AE74F64E765760CB75
+
+Captured fully GPU-rendered navigation may request a one-millisecond cut-surface
+lock wait. The second retained GPU travel surface stays nonblocking. Publication
+paired with a CPU travel bitmap, noncaptured interaction, and released detail
+keep zero-timeout locks. This is a requested timeout, not a wall-clock guarantee.
+Focus completion uses Input priority only for eligible GPU cut-only files; this
+eligibility is captured on the UI thread before asynchronous work. Files with
+travel lines, software rendering, and precision fallbacks keep Background focus
+completion. Original timer scheduling and per-input invalidation are retained.
+
+Final executable: 688 required-native rendering assertions, zero skipped, and
+1,961 Job UI assertions passed. New coverage includes actual compositor lock
+contention, capture loss, rapid re-grabs, 1,025 reversal packets, focus under
+input pressure, precision fallback, CPU ownership, and exact released cameras.
+
+Finishing.nc: 1,522,156 motion segments, zero rapids, 8.083 estimated hours.
+Original source SHA256 C770865B62CA1A3D5955923AFAD204C922FB61964E2EDFC47631D355ABA023CD.
+Four same-executable runs in ABBA order, two CPUs, requested 240 inputs/s,
+6-second phases. Median per-run p95 camera-publication gaps, control -> candidate:
+  Fit sustained:    19.08 -> 15.81 ms (17.1% shorter).
+  Fit re-grabs:     16.81 -> 13.58 ms (19.2% shorter).
+  25x sustained:     8.52 ->  8.58 ms (essentially flat; repeats vary).
+  25x re-grabs:     16.91 -> 11.15 ms (34.1% shorter).
+The three improved phase ranges separate, but close sustained repeats overlap.
+Largest actual-file publication gap: 57.38 -> 47.38 ms. Some input/grab tails
+worsen: close re-grab first-publication p95 is 7.72 -> 13.18 ms. These are camera
+publication observations, not display FPS or physical mouse latency.
+
+Separate final generated AB covers the built-in pocket and three two-million-
+segment fixtures estimated at 26.00, 26.42 and 34.46 hours; 224 integrity checks pass.
+Some tails remain worse. CPU-only and CPU-travel scheduling policies are unchanged,
+so differences on those routes do not establish optimization gains. Final forced
+software rendering passes 92 checks over 16 phases with exact settlement, but its
+worst publication gap is 561.34 ms: it is functional, not smooth on extreme files.
+
+The final source snapshot has 72 build-input hashes and 82 verified archive entries;
+it excludes the user's G-code. Superseded experiments and the v22d invalid test
+fixture failure remain separate. Native screenshot capture failed twice with
+'foreground window did not report a process id'; no fresh manual interaction
+check is claimed. Two constrained desktop CPUs do not emulate the unknown laptop.
+No physical hardware was connected. No Fusion settings changed in this pass.
+
+Final report: release/gcode-workspace-v22/PERFORMANCE.txt
+Evidence: ui-test-results/fast-drag-20261013/v22e-* and build-manifest-final.json.
+
+November 17, 2026 — code review follow-up
+
+These results supersede earlier descriptions of simultaneous XYZ Work return,
+UI-thread vertex upload, camera bindings, software rapid rendering and update
+installation. The controller checks used simulated transports. The viewer ran
+on Windows with the native renderer. Physical machine motion was not tested.
+
+Job control and G-code
+
+- Closing or disconnecting during an active job asks for confirmation. A job
+  stop or streaming error stops further dispatch and asks for feed hold.
+  A bounded wait for a fresh stopped status precedes reset. An unconfirmed
+  stop reports possible position loss. The dedicated software emergency reset
+  can interrupt that wait. Alarm unlock is available through the UI and $X.
+- The start checks use reported machine travel, work offsets and exact arc bounds.
+  When the homing origin is unknown, only the job span can be checked. The Work
+  return uses separate Z, XY and descent moves with user-selectable G54 clearance
+  (5 mm by default). The operator must choose clearance to suit the fixture.
+- Setup confirmation tracks work position. A cancelled or failed import retains
+  the previous job. A rejected Start cannot switch the display to an older job.
+  An unchanged starting position and rapid rates can reuse validated geometry.
+- Buffered linear laser moves respect the reported serial receive capacity.
+  Other commands retain ordered acknowledgements and synchronization barriers.
+  The simulator covers multiple planned moves, Idle during dwell, completion,
+  feed hold, cancellation and lost acknowledgements. Physical throughput and
+  stopping distance remain unmeasured.
+- Every XY arc needs an explicit X or Y endpoint. Parser and simulator cover
+  missing-plane-axis and unused-offset cases. Explicit-endpoint helical full
+  circles still work. Near-diameter R arcs give an I/J diagnostic, and small
+  directed sweeps follow the GRBL full-turn rule. Rapid time uses the limiting
+  axis rate from $110–$112 when available. Acceleration remains outside the estimate.
+
+Viewer and input
+
+- Tested PowerMill middle/Shift-middle bindings, incremental orbit, wheel extent
+  and reversal, axis-constrained rotation, zoom box and fit. Tests cover drag
+  ownership, click threshold, modifier keys, wheel input during orbit, pending
+  picks, view-cube interaction and stable magnification after a resize.
+- Fitted views pivot around the bounds centre. Close-up ray picking uses cut
+  geometry and begins without waiting for its asynchronous result. The 18%
+  overhang transition and relative zoom limits approximate the available Fusion
+  captures. Fusion's exact thresholds remain unknown.
+- GPU geometry uses local group origins and bounded display levels of detail.
+  Actual GPU readback tests resolve two cuts 0.032 mm apart in clusters separated
+  by one million mm. The exact source path continues to drive machining.
+  Shader bytecode and library probing are cached, vertex upload runs on a worker,
+  presentation uses the window monitor's adapter at device creation, and
+  device-class errors trigger one recreation attempt. Driver error text is
+  available in the fallback status. A rapid-layer failure leaves cuts visible.
+- Ordinary rapid paths share the cut surface during navigation. Dense paths can
+  use a second GPU surface within the resource budget. Exact settled dashes and
+  a bounded software path remain available. A held gesture reuses its composition
+  callback and wheel settlement waits 350 ms. The card shadow is outside the
+  viewer surface. Device-scaled raster sizing also accounts for the host Viewbox.
+- The grid uses periodic fills for oblique views, with physical-pixel aligned
+  lines in cardinal views. Pixel tests compare actual WPF output in four views
+  and two unit systems. Cube faces, marker and grid follow the published camera.
+  The cube reuses face outlines and computes hit regions on demand.
+- The existing cut and rapid colours and overlap coverage were retained. Depth
+  colouring and a new D3D11 presentation host are separate design changes.
+
+Updates, build and integration
+
+- The helper verifies Windows trust and the installed publisher public key,
+  product and selected version before replacement. The helper rejects an unsigned
+  download even when its GitHub SHA-256 matches. Clients moving to a signed key
+  for the first time need a trusted manual install. CI tests the final file
+  independently of loose DLLs. Release publication requires successful signing.
+  Production signing needs an owner-provisioned Key Vault certificate and access.
+- Tests cover more than 1,000 releases, literal bracketed install paths, rollback,
+  concurrent installers, atomic ready/report publication, one-time failure
+  reporting and cleanup of stale updater-owned staging files. CI checks the base
+  version after a stable tag. Portable builds require the native toolchain unless
+  the CPU-only build is explicitly selected.
+- Restored the four jog-preset changes already present on origin/dev, including
+  custom values, unit pairing, fractional inch labels and popup layout. The
+  nested MillBeam source copy is outside the solution and the single-file build.
+
+Measured results
+
+- 78 controller/parser test groups, 24 updater checks and seven offline release
+  publication tests passed. The viewer performance suite passed 720 checks,
+  including two million generated moves, rapid-layer and GPU-loss tests,
+  eight grid pixel comparisons, large pans, close zoom and stale-frame checks.
+- On an RTX 4090 and a 2560 × 1440, 240 Hz desktop, identical instrumented
+  baseline and candidate viewers rendered Butterfly V2 at 1804 × 961. A version
+  stamp sampled from the composed desktop distinguished new camera frames from
+  repeated images during ten seconds of sustained synthetic 240 Hz orbit input.
+  At fit, v22 and the candidate produced 61.7 and 199.4 distinct frames/s.
+  The 95th-percentile frame gap fell from 20.61 to 12.51 ms. At 25× zoom the
+  rates were 87.6 and 92.8 frames/s, with the 95th percentile rising from
+  20.74 to 26.57 ms. The candidate had zero cut-surface lock misses in this
+  close-up run. These results fall short of sustained one-refresh presentation.
+- This comparison used an offline viewer window and synthetic pointer input.
+  It does not cover the report's full minute per gesture on four files in the
+  maximized application. Desktop frame stamps and application publications are
+  different measurements. Details and per-phase samples are under
+  ui-test-results/review-20261117/timing.

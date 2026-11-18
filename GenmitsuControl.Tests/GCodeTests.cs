@@ -56,12 +56,18 @@ internal static class GCodeTests
         var clockwise = Parse("G21G90\nG2X0Y-10I-10F600", new(10, 0, 0));
         Check(clockwise.Segments.All(s => s.End.X >= -1e-8 && s.End.Y <= 1e-8), "Clockwise arc takes wrong quadrant.");
 
-        var helix = Parse("G21G90\nG3 I-10 Z4 F600", new(10, 0, 0));
+        Reject("G21G90\nG0X10Y0\nG3 I-10 Z4 F600", 3);
+        Reject("G21G90\nG0X10Y0\nG2 I5 F600", 3);
+        Reject("G21G90\nG0X10Y0\nG2X10I5F600\nI5J0", 4);
+        Reject("G21G90\nG0X0Y0\nG2X6Y8R5F600", 3);
+        var nearCircle = Parse("G21G90\nG3X100Y.00001I-100F600", new(100, 0, 0));
+        Check(nearCircle.Min.X < -99.99 && nearCircle.Max.Y > 99.99, "GRBL angular tolerance must produce a full turn.");
+        var helix = Parse("G21G90\nG3 X10 I-10 Z4 F600", new(10, 0, 0));
         Position(helix.Segments[^1].End, 10, 0, 4);
         Check(helix.Segments.Count >= 72 && helix.Segments.All(s => s.End.Z >= s.Start.Z), "Helical full circle was not interpolated.");
         Near(helix.EstimatedDuration.TotalSeconds, Math.Sqrt(Math.Pow(20 * Math.PI, 2) + 16) / 10, 0.00001);
 
-        var exactBounds = Parse("G21G90\nG3I-9J-4F600", new(9, 4, 0));
+        var exactBounds = Parse("G21G90\nG3Y4I-9J-4F600", new(9, 4, 0));
         double exactRadius = Math.Sqrt(97);
         Position(exactBounds.Min, -exactRadius, -exactRadius, 0);
         Position(exactBounds.Max, exactRadius, exactRadius, 0);
@@ -83,6 +89,9 @@ internal static class GCodeTests
         Position(program.Segments[0].Start, 100, 200, 10);
         Position(program.Segments[^1].End, 110, 210, 10);
         Near(program.EstimatedDuration.TotalSeconds, 4.1, 0.00001);
+        var rapid = GCodeParser.Parse("G21G90\nG0X60Y60Z10", "rapid.nc", rapidRates: new(6000, 3000, 100));
+        Near(rapid.EstimatedDuration.TotalSeconds, 6, 0.00001);
+        Position(rapid.GetPreviewPosition(TimeSpan.FromSeconds(3)), 30, 30, 5);
         Check(program.SourceText == source && !program.RequiresStartPosition, "Source text or anchored preview metadata was lost.");
 
         var noMotion = Parse("G21G90G17G94G54G40G49G80\nM5\nG4P1\nM30");
@@ -182,7 +191,7 @@ internal static class GCodeTests
         Position(program.GetPreviewPosition(TimeSpan.FromSeconds(155.6)), 30, 0, 0);
         Position(program.GetPreviewPosition(TimeSpan.MaxValue), 30, 0, 0);
 
-        var helix = Parse("G21G90\nG3I-10Z4F600\nG4P10", new(10, 0, 0));
+        var helix = Parse("G21G90\nG3X10I-10Z4F600\nG4P10", new(10, 0, 0));
         double arcSeconds = Math.Sqrt(400 * Math.PI * Math.PI + 16) / 10;
         Position(helix.GetPreviewPosition(TimeSpan.FromSeconds(arcSeconds / 2)), -10, 0, 2);
         Position(helix.GetPreviewPosition(TimeSpan.FromSeconds(arcSeconds + 5)), 10, 0, 4);
@@ -307,7 +316,7 @@ internal static class GCodeTests
         try { Parse(new string(' ', GCodeParser.MaximumFileCharacters + 1)); throw new Exception("Oversized file accepted."); }
         catch (FormatException) { }
         // Expanding arcs must respect the geometry cap even when the input text remains small.
-        Reject("G21G90\nG0X100000Y0\n" + string.Concat(Enumerable.Repeat("G3I-100000F100\n", 3000)),
+        Reject("G21G90\nG0X100000Y0\n" + string.Concat(Enumerable.Repeat("G3Y0I-100000F100\n", 3000)),
             1, new(0, 0, 0), requireExactLine: false, messageContains: "segment limit");
     }
 

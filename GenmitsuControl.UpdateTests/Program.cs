@@ -89,9 +89,11 @@ Test("Check uses pagination, GitHub headers and no credential", async () =>
         Check(request.Headers.UserAgent.ToString().Contains("MillBeam"), "Missing user agent.");
         Check(request.Headers.Contains("X-GitHub-Api-Version"), "Missing API version.");
         Check(request.Headers.Authorization is null, "Unexpected credential.");
-        return Task.FromResult(requests == 1 ? Json(Enumerable.Repeat(Release("v1.4.4"), 100).ToArray()) : Json(Release("v1.5.0")));
+        var page = requests <= 10 ? Json(Enumerable.Repeat(Release("v1.4.4"), 100).ToArray()) : Json(Release("v1.5.0"));
+        if (requests <= 10) page.Headers.TryAddWithoutValidation("Link", $"<https://api.github.com/repos/BigUziHert/MillBeam/releases?page={requests + 1}>; rel=\"next\"");
+        return Task.FromResult(page);
     });
-    Check((await client.CheckAsync("1.4.4", false))?.Version == "1.5.0" && requests == 2, "Pagination failed.");
+    Check((await client.CheckAsync("1.4.4", false))?.Version == "1.5.0" && requests == 11, "Pagination failed beyond 1000 releases.");
 });
 Test("Reject release without GitHub SHA-256 digest", () => ThrowsAsync(() => StaticClient(Release("v1.5.0", digest: "")).CheckAsync("1.4.4", false), "SHA-256"));
 Test("Reject wrong asset, oversized asset and repository substitution", async () =>
@@ -171,20 +173,22 @@ Test("User cancellation remains cancellation, not a failed update", async () =>
 
 if (OperatingSystem.IsWindows())
 {
-    // All executable changes below stay in a unique temp fixture directory; these are cmd.exe copies,
+    // All executable changes below stay in a unique temp fixture directory; these are signed Windows binaries,
     // and the only process stopped by a test is the sleeping child created by that same test.
-    async Task<(PreparedUpdate Update, string Target, Process Parent)> Fixture(bool invalidUpdate = false)
+    async Task<(PreparedUpdate Update, string Target, Process Parent)> Fixture(bool failsAtStartup = false, bool unsigned = false)
     {
         var root = Path.Combine(Path.GetTempPath(), "MillBeam-update-tests", Guid.NewGuid().ToString("N"));
         var stage = Path.Combine(root, "stage");
         Directory.CreateDirectory(stage);
-        var target = Path.Combine(root, "MillBeam.exe");
-        var cmd = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
-        File.Copy(cmd, target);
-        var bytes = invalidUpdate ? Encoding.UTF8.GetBytes("Not a Windows executable") : (await File.ReadAllBytesAsync(cmd)).Concat(new byte[] { 0x4d, 0x42 }).ToArray();
+        var install = Directory.CreateDirectory(Path.Combine(root, "MillBeam [portable]"));
+        var target = Path.Combine(install.FullName, "MillBeam.exe");
+        var binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), failsAtStartup ? "findstr.exe" : "hostname.exe");
+        File.Copy(binary, target);
+        var bytes = unsigned ? Encoding.UTF8.GetBytes("Unsigned test fixture") : await File.ReadAllBytesAsync(binary);
         var download = Path.Combine(stage, "MillBeam.download");
         await File.WriteAllBytesAsync(download, bytes);
-        var release = DownloadRelease(Convert.ToHexString(SHA256.HashData(bytes)), bytes.Length);
+        var release = DownloadRelease(Convert.ToHexString(SHA256.HashData(bytes)), bytes.Length)
+            with { Version = FileVersionInfo.GetVersionInfo(target).ProductVersion! };
         var start = new ProcessStartInfo
         {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -236,6 +240,19 @@ if (OperatingSystem.IsWindows())
         }
         finally { End(fixture.Parent); }
     });
+    Test("Two installers cannot take over the same portable executable", async () =>
+    {
+        var first = await Fixture();
+        var second = await Fixture();
+        try
+        {
+            using var handoff = await UpdateInstaller.PrepareForProcessAsync(first.Update, first.Target, first.Parent, TimeSpan.FromSeconds(20));
+            await ThrowsAsync(() => UpdateInstaller.PrepareForProcessAsync(second.Update, first.Target, second.Parent, TimeSpan.FromSeconds(20)), "Another MillBeam");
+            handoff.Cancel();
+            Check(await WaitResult(handoff.StagingDirectory) == "NotInstalled", "Original installer did not release its handoff.");
+        }
+        finally { End(first.Parent); End(second.Parent); }
+    });
     Test("Installer parent exit timeout leaves current executable unchanged", async () =>
     {
         var fixture = await Fixture();
@@ -259,9 +276,29 @@ if (OperatingSystem.IsWindows())
         }
         finally { End(fixture.Parent); }
     });
-    Test("Installer rolls back exact old bytes when updated executable cannot launch", async () =>
+    Test("Installer rejects unsigned executable even with matching release digest", async () =>
     {
-        var fixture = await Fixture(invalidUpdate: true);
+        var fixture = await Fixture(unsigned: true);
+        try
+        {
+            await ThrowsAsync(() => UpdateInstaller.PrepareForProcessAsync(fixture.Update, fixture.Target, fixture.Parent, TimeSpan.FromSeconds(10)), "signatures");
+            Check(!File.Exists(fixture.Target + ".previous"), "Unsigned data replaced current application.");
+        }
+        finally { End(fixture.Parent); }
+    });
+    Test("Installer rejects a trusted executable relabeled as a newer version", async () =>
+    {
+        var fixture = await Fixture();
+        try
+        {
+            var mislabeled = fixture.Update with { Release = fixture.Update.Release with { Version = "99.0.0" } };
+            await ThrowsAsync(() => UpdateInstaller.PrepareForProcessAsync(mislabeled, fixture.Target, fixture.Parent, TimeSpan.FromSeconds(10)), "release version");
+        }
+        finally { End(fixture.Parent); }
+    });
+    Test("Installer restores previous executable when signed replacement exits with an error", async () =>
+    {
+        var fixture = await Fixture(failsAtStartup: true);
         try
         {
             var original = await File.ReadAllBytesAsync(fixture.Target);
@@ -269,10 +306,36 @@ if (OperatingSystem.IsWindows())
             End(fixture.Parent);
             Check(await WaitResult(handoff.StagingDirectory) == "RolledBack", "Failed launch did not restore previous executable.");
             Check((await File.ReadAllBytesAsync(fixture.Target)).SequenceEqual(original), "Rollback did not restore exact previous bytes.");
+            var rejected = Directory.GetFiles(Path.GetDirectoryName(fixture.Target)!, ".millbeam-failed-*.exe").Single();
+            Check(!File.Exists(fixture.Target + ".previous") &&
+                Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(rejected))) == fixture.Update.Release.Sha256,
+                "Rollback did not atomically restore the backup and preserve the rejected executable.");
         }
         finally { if (!fixture.Parent.SafeHasExited()) End(fixture.Parent); }
     });
 }
+
+Test("Startup reports a rollback once and removes only old owned staging files", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "MillBeam-update-tests", Guid.NewGuid().ToString("N"));
+    var stage = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N")));
+    var unrelated = Directory.CreateDirectory(Path.Combine(root, "other"));
+    var target = Path.Combine(root, "MillBeam.exe");
+    var now = DateTime.UtcNow;
+    File.WriteAllText(Path.Combine(stage.FullName, "result.json"),
+        JsonSerializer.Serialize(new { Status = "RolledBack", Message = "Restored.", TargetPath = target }));
+    Check(UpdateStaging.Collect(root, target, now).SequenceEqual(["Restored."]), "Missing rollback result.");
+    Check(UpdateStaging.Collect(root, target, now).Count == 0, "Repeated rollback result.");
+    Check(File.Exists(Path.Combine(stage.FullName, "result.json")), "Startup consumed another instance's installer handoff result.");
+    var otherFile = Path.Combine(unrelated.FullName, "result.json");
+    File.WriteAllText(otherFile, "keep");
+    var broken = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N")));
+    File.WriteAllText(Path.Combine(broken.FullName, "result.json"), "{");
+    UpdateStaging.Collect(root, target, now.AddDays(2));
+    Check(!Directory.Exists(stage.FullName) && !Directory.Exists(broken.FullName) && File.Exists(otherFile),
+        "Staging cleanup removed unrelated data or left stale files.");
+    return Task.CompletedTask;
+});
 
 var failed = 0;
 foreach (var test in tests)

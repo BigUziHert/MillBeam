@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
@@ -10,16 +11,21 @@ namespace GenmitsuControl.Desktop;
 /// Owns the expensive preview work. Source paths are immutable; only the display is
 /// simplified. Raster buffers are bounded by the viewport, not by the job length.
 /// </summary>
-internal sealed class ToolpathRenderWorker : IDisposable
+internal sealed partial class ToolpathRenderWorker : IDisposable
 {
     internal sealed record Request(GCodeProgram Program, Vector3D Center, Vector3D Right, Vector3D Up,
         double Scale, double PanX, double PanY, double Width, double Height, bool Interactive,
-        CancellationToken ProgramCancellation, CancellationToken Cancellation);
+        CancellationToken ProgramCancellation, CancellationToken Cancellation, double DeviceScaleX = 1, double DeviceScaleY = 1);
 
     internal sealed record Frame(BitmapSource Cuts, BitmapSource Rapids, int Segments, double PixelError,
         double Milliseconds, bool Interactive, Vector3D? CenterFocus, double CenterFocusDistance);
 
-    private sealed record Work(Request Request, TaskCompletionSource<Frame> Completion);
+    private sealed record Work(Request Request, TaskCompletionSource<Frame>? RenderCompletion = null,
+        TaskCompletionSource<Focus>? FocusCompletion = null)
+    {
+        internal void Cancel() { RenderCompletion?.TrySetCanceled(); FocusCompletion?.TrySetCanceled(); }
+        internal void Fail(Exception error) { RenderCompletion?.TrySetException(error); FocusCompletion?.TrySetException(error); }
+    }
     private readonly object _gate = new();
     private readonly AutoResetEvent _signal = new(false);
     private readonly Thread _thread;
@@ -30,6 +36,8 @@ internal sealed class ToolpathRenderWorker : IDisposable
     private double _interactionError;
     private PreviewVertex[]? _fineInteractionPath;
     private double _fineInteractionError;
+    private PartialPath? _partialInteractionPath;
+    private double _partialInteractionError;
     private double _failedFineTolerance;
     private SourceBlock[]? _sourceBlocks;
     private const double InteractiveCachePixelError = 0.5;
@@ -37,6 +45,7 @@ internal sealed class ToolpathRenderWorker : IDisposable
 
     private readonly record struct PreviewVertex(Vector3D Position, bool Rapid, bool StartsStroke);
     private readonly record struct SourceBlock(int First, int Count, Vector3D Min, Vector3D Max);
+    private sealed record PartialPath(PreviewVertex[]?[] Chunks, int VertexCount);
     private sealed class CacheBudgetException : Exception { }
 
     internal ToolpathRenderWorker()
@@ -49,14 +58,19 @@ internal sealed class ToolpathRenderWorker : IDisposable
     internal Task<Frame> RenderAsync(Request request)
     {
         var completion = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Enqueue(new Work(request, RenderCompletion: completion));
+        return completion.Task;
+    }
+
+    private void Enqueue(Work work)
+    {
         lock (_gate)
         {
-            if (_disposed) { completion.SetCanceled(); return completion.Task; }
-            _pending?.Completion.TrySetCanceled();
-            _pending = new Work(request, completion);
+            if (_disposed) { work.Cancel(); return; }
+            _pending?.Cancel();
+            _pending = work;
             _signal.Set();
         }
-        return completion.Task;
     }
 
     private void Run()
@@ -76,6 +90,11 @@ internal sealed class ToolpathRenderWorker : IDisposable
                 if (work is null) continue;
                 try
                 {
+                    if (work.FocusCompletion is { } focusCompletion)
+                    {
+                        focusCompletion.TrySetResult(ResolveFocus(work.Request));
+                        continue;
+                    }
                     // Finish a reusable model-space cache across camera changes;
                     // changing the actual program or unloading cancels it.
                     work.Request.ProgramCancellation.ThrowIfCancellationRequested();
@@ -83,10 +102,10 @@ internal sealed class ToolpathRenderWorker : IDisposable
                     work.Request.Cancellation.ThrowIfCancellationRequested();
                     EnsureFineInteractionPath(work.Request);
                     work.Request.Cancellation.ThrowIfCancellationRequested();
-                    work.Completion.TrySetResult(Render(work.Request));
+                    work.RenderCompletion!.TrySetResult(Render(work.Request));
                 }
-                catch (OperationCanceledException) { work.Completion.TrySetCanceled(); }
-                catch (Exception error) { work.Completion.TrySetException(error); }
+                catch (OperationCanceledException) { work.Cancel(); }
+                catch (Exception error) { work.Fail(error); }
             }
         }
         finally { _signal.Dispose(); }
@@ -100,6 +119,8 @@ internal sealed class ToolpathRenderWorker : IDisposable
         _interactionError = 0;
         _fineInteractionPath = null;
         _fineInteractionError = 0;
+        _partialInteractionPath = null;
+        _partialInteractionError = 0;
         _failedFineTolerance = 0;
         _sourceBlocks = null;
         if (program.Segments.Count >= 30_000)
@@ -122,26 +143,41 @@ internal sealed class ToolpathRenderWorker : IDisposable
         _cachedProgram = program;
     }
 
-    private void EnsureFineInteractionPath(Request request)
+    private void EnsureFineInteractionPath(Request request, int maximumVertices = 320_000)
     {
         if (!request.Interactive || request.Program.Segments.Count < 30_000
             || _interactionPath is not null && CacheFitsProjection(_interactionError, request.Scale, true)
             || _fineInteractionPath is not null && CacheFitsProjection(_fineInteractionError, request.Scale, true)) return;
         // Build on this worker once, then reuse in every orientation. Half the current budget leaves
         // room for further zooming without rebuilding on every wheel tick. Geometry is never relaxed
-        // to fit the memory budget: an over-budget cache falls back to the full source path instead.
+        // to fit the memory budget: an over-budget cache retains useful bounded chunks, with the
+        // original source for every uncached chunk.
         double tolerance = InteractiveCachePixelError / request.Scale / 2;
         if (!double.IsFinite(tolerance) || tolerance <= 0 || tolerance <= _failedFineTolerance) return;
         try
         {
-            _fineInteractionPath = BuildInteractionPath(request.Program, tolerance, 320_000, request.ProgramCancellation);
+            _fineInteractionPath = BuildInteractionPath(request.Program, tolerance, maximumVertices, request.ProgramCancellation);
             _fineInteractionError = tolerance;
+            _partialInteractionPath = null;
+            _partialInteractionError = 0;
         }
         catch (CacheBudgetException)
         {
-            // A denser cache cannot remedy an exceeded vertex budget. Do not repeat this expensive
-            // attempt during every drag frame; a coarser future request may still be worth trying.
+            // A denser complete cache cannot remedy an exceeded vertex budget. Do not repeat this
+            // expensive attempt during every drag frame; a coarser request may still be worth trying.
             _failedFineTolerance = Math.Max(_failedFineTolerance, tolerance);
+            // A coarser wheel tick can still overflow the full cache. Keep usable partial geometry
+            // instead of rescanning the entire program to replace it with another bounded subset.
+            if (_partialInteractionPath is not null
+                && CacheFitsProjection(_partialInteractionError, request.Scale, true)) return;
+            // Jobs with a successful complete cache keep their established source fallback at
+            // closer zooms. Preparing another cache there delays input without a proven benefit.
+            if (_fineInteractionPath is not null) return;
+            _partialInteractionPath = null;
+            var partialPath = BuildPartialPath(request.Program.Segments, _sourceBlocks!, tolerance,
+                maximumVertices, request.ProgramCancellation);
+            _partialInteractionPath = partialPath.VertexCount == 0 ? null : partialPath;
+            _partialInteractionError = _partialInteractionPath is null ? 0 : tolerance;
         }
     }
 
@@ -166,6 +202,128 @@ internal sealed class ToolpathRenderWorker : IDisposable
         return points.ToArray();
     }
 
+    internal static Vector3D[]? TrySimplifyGpuCuts(GCodeProgram program, double tolerance,
+        int segmentBudget, CancellationToken token)
+    {
+        var vertices = new List<Vector3D>();
+        Vector3D? previous = null;
+        bool cutting = false;
+        int strokeStart = 0;
+        var reducer = new PolylineReducer(tolerance, token, point =>
+        {
+            if (previous is { } start)
+            {
+                if (vertices.Count / 2 >= segmentBudget) throw new CacheBudgetException();
+                vertices.Add(start);
+                vertices.Add(point);
+            }
+            previous = point;
+        });
+        void FinishStroke()
+        {
+            if (!cutting) return;
+            reducer.Finish();
+            if (vertices.Count == strokeStart && previous is { } point)
+            {
+                if (vertices.Count / 2 >= segmentBudget) throw new CacheBudgetException();
+                vertices.Add(point);
+                vertices.Add(point);
+            }
+        }
+        try
+        {
+            WalkSource(program, token, (start, rapid) =>
+            {
+                FinishStroke();
+                strokeStart = vertices.Count;
+                cutting = !rapid;
+                previous = null;
+                if (cutting) reducer.Start(start);
+            }, point => { if (cutting) reducer.Add(point); });
+            FinishStroke();
+            return vertices.ToArray();
+        }
+        catch (CacheBudgetException) { return null; }
+    }
+
+    private static PartialPath BuildPartialPath(IReadOnlyList<ToolpathSegment> segments, IReadOnlyList<SourceBlock> blocks,
+        double tolerance, int maximumVertices, CancellationToken token)
+    {
+        var chunks = new PreviewVertex[]?[blocks.Count];
+        if (maximumVertices < 2) return new PartialPath(chunks, 0);
+        var retained = new PriorityQueue<int, double>();
+        var replaced = new List<int>();
+        int vertices = 0;
+        // Only one candidate is prepared at a time. Retained vertex storage never exceeds the
+        // original fine-cache budget; a block with little reduction cannot displace a useful one.
+        var points = new List<PreviewVertex>(1024);
+        bool rapid = false, startsStroke = false;
+        void Emit(Vector3D point)
+        {
+            points.Add(new PreviewVertex(point, rapid, startsStroke));
+            startsStroke = false;
+        }
+        var reducer = new PolylineReducer(tolerance, token, Emit);
+        for (int blockIndex = 0; blockIndex < blocks.Count; blockIndex++)
+        {
+            token.ThrowIfCancellationRequested();
+            points.Clear();
+            var block = blocks[blockIndex];
+            Vector3D previous = default;
+            bool hasPrevious = false;
+            for (int index = block.First; index < block.First + block.Count; index++)
+            {
+                var segment = segments[index];
+                var first = Position(segment.Start);
+                if (!hasPrevious || rapid != segment.Rapid || first != previous)
+                {
+                    reducer.Finish();
+                    rapid = segment.Rapid;
+                    startsStroke = true;
+                    if (rapid) Emit(first);
+                    else reducer.Start(first);
+                }
+                previous = Position(segment.End);
+                // Model reduction would change rapid arc length and therefore the dash phase.
+                // Keep rapid vertices exact, including when a rapid crosses chunk boundaries.
+                if (rapid) Emit(previous);
+                else reducer.Add(previous);
+                hasPrevious = true;
+            }
+            reducer.Finish();
+            if (points.Count >= block.Count || points.Count > maximumVertices) continue;
+            double benefit = (double)block.Count / points.Count;
+            if (vertices + points.Count > maximumVertices
+                && retained.TryPeek(out _, out double leastBenefit) && benefit <= leastBenefit) continue;
+            // Never evict a more useful block just to fit a larger candidate. Tentatively remove
+            // lower-benefit entries; restore them if their combined space is insufficient.
+            replaced.Clear();
+            while (vertices + points.Count > maximumVertices
+                && retained.TryPeek(out int removed, out double removedBenefit) && removedBenefit < benefit)
+            {
+                retained.Dequeue();
+                vertices -= chunks[removed]!.Length;
+                replaced.Add(removed);
+            }
+            if (vertices + points.Count > maximumVertices)
+            {
+                foreach (int removed in replaced)
+                {
+                    vertices += chunks[removed]!.Length;
+                    retained.Enqueue(removed, (double)blocks[removed].Count / chunks[removed]!.Length);
+                }
+                continue;
+            }
+            // Evict before allocating the candidate array, bounding live candidate + retained
+            // arrays even for programs whose every block has high geometric complexity.
+            foreach (int removed in replaced) chunks[removed] = null;
+            chunks[blockIndex] = points.ToArray();
+            vertices += points.Count;
+            retained.Enqueue(blockIndex, benefit);
+        }
+        return new PartialPath(chunks, vertices);
+    }
+
     private static bool CacheFitsProjection(double worldError, double scale, bool interactive) =>
         double.IsFinite(worldError) && worldError >= 0 && double.IsFinite(scale) && scale > 0
         && worldError * scale <= (interactive ? InteractiveCachePixelError : DetailedCachePixelError);
@@ -182,15 +340,21 @@ internal sealed class ToolpathRenderWorker : IDisposable
         var watch = Stopwatch.StartNew();
         var token = request.Cancellation;
         token.ThrowIfCancellationRequested();
-        var maximumDimension = request.Interactive ? 640 : 1920;
-        var pixelScale = Math.Min(1, Math.Min(maximumDimension / Math.Max(request.Width, request.Height),
-            Math.Sqrt(2_000_000 / (request.Width * request.Height))));
-        int width = Math.Max(1, (int)Math.Ceiling(request.Width * pixelScale));
-        int height = Math.Max(1, (int)Math.Ceiling(request.Height * pixelScale));
+        // Fit to physical pixels, including monitor DPI and the host Viewbox. Bound
+        // allocation on large desktops and retain a smaller budget for dense live drags.
+        double physicalWidth = request.Width * request.DeviceScaleX;
+        double physicalHeight = request.Height * request.DeviceScaleY;
+        bool denseDrag = request.Interactive && request.Program.Segments.Count >= 30_000;
+        int maximumDimension = denseDrag ? 1280 : 8192;
+        int pixelBudget = denseDrag ? 1_000_000 : 8_294_400;
+        double reduction = Math.Min(1, Math.Min(maximumDimension / Math.Max(physicalWidth, physicalHeight),
+            Math.Sqrt(pixelBudget / (physicalWidth * physicalHeight))));
+        int width = Math.Max(1, (int)Math.Round(physicalWidth * reduction));
+        int height = Math.Max(1, (int)Math.Round(physicalHeight * reduction));
         // Rounded bitmap dimensions must map back to the exact requested logical rectangle. Using
         // the unrounded scale in both axes makes the stretched image drift from grid/tool markers.
         double pixelScaleX = width / request.Width, pixelScaleY = height / request.Height;
-        pixelScale = Math.Min(pixelScaleX, pixelScaleY);
+        double pixelScale = Math.Min(pixelScaleX, pixelScaleY);
         var raster = new PathRaster(width, height, pixelScale, token);
         var screenTolerance = request.Interactive ? 1.5 : 0.65;
         PreviewVertex[]? cachedPath = null;
@@ -205,23 +369,37 @@ internal sealed class ToolpathRenderWorker : IDisposable
             cachedPath = _fineInteractionPath;
             cacheError = _fineInteractionError * request.Scale;
         }
+        PartialPath? partialPath = null;
+        if (cachedPath is null && _partialInteractionPath is not null
+            && CacheFitsProjection(_partialInteractionError, request.Scale, request.Interactive))
+        {
+            partialPath = _partialInteractionPath;
+            cacheError = _partialInteractionError * request.Scale;
+        }
         bool rapid = false, hasPrevious = false;
         Vector3D previous = default;
         double dashDistance = 0;
-        var reducer = new PolylineReducer(screenTolerance * pixelScale, token, point =>
+        void Draw(Vector3D point)
         {
             if (hasPrevious) raster.DrawLine(previous.X, previous.Y, point.X, point.Y, rapid, ref dashDistance);
             previous = point;
             hasPrevious = true;
-        });
+        }
+        // Hybrid paths replace a source fallback whose total bound was screenTolerance. Debit
+        // their model error instead of silently adding it. Rapids retain their exact source and
+        // previous screen reduction/dash behavior; chunk boundaries never reset either reducer.
+        var reducer = new PolylineReducer((screenTolerance - (partialPath is null ? 0 : cacheError)) * pixelScale, token, Draw);
+        var rapidReducer = partialPath is null ? reducer : new PolylineReducer(screenTolerance * pixelScale, token, Draw);
+        var activeReducer = reducer;
         Vector3D Project(Vector3D position) => ProjectToRaster(position, request, pixelScaleX, pixelScaleY);
         void Start(Vector3D point, bool isRapid)
         {
-            reducer.Finish();
+            activeReducer.Finish();
             rapid = isRapid;
             dashDistance = 0;
             hasPrevious = false;
-            reducer.Start(Project(point));
+            activeReducer = rapid ? rapidReducer : reducer;
+            activeReducer.Start(Project(point));
         }
         if (cachedPath is not null)
         {
@@ -230,7 +408,7 @@ internal sealed class ToolpathRenderWorker : IDisposable
             {
                 if ((count++ & 1023) == 0) token.ThrowIfCancellationRequested();
                 if (vertex.StartsStroke) Start(vertex.Position, vertex.Rapid);
-                else reducer.Add(Project(vertex.Position));
+                else activeReducer.Add(Project(vertex.Position));
             }
         }
         else if (_sourceBlocks is { } blocks)
@@ -239,15 +417,15 @@ internal sealed class ToolpathRenderWorker : IDisposable
             // viewport side. Include reducer deviation and raster bleed so edge crossings survive.
             double margin = screenTolerance + 2 / pixelScale;
             WalkVisibleBlocks(request.Program.Segments, blocks, block => IntersectsViewport(block, request, margin),
-                token, Start, point => reducer.Add(Project(point)));
+                token, Start, point => activeReducer.Add(Project(point)), partialPath?.Chunks);
         }
-        else WalkSource(request.Program, token, Start, point => reducer.Add(Project(point)));
-        reducer.Finish();
+        else WalkSource(request.Program, token, Start, point => activeReducer.Add(Project(point)));
+        activeReducer.Finish();
         token.ThrowIfCancellationRequested();
         var cuts = raster.Bitmap(false);
         var rapids = raster.Bitmap(true);
-        var focus = FindCenterFocus(request.Program.Segments, _sourceBlocks, request, token);
-        return new Frame(cuts, rapids, raster.SegmentCount, screenTolerance + cacheError,
+        var focus = ResolveFocus(request);
+        return new Frame(cuts, rapids, raster.SegmentCount, screenTolerance + (partialPath is null ? cacheError : 0),
             watch.Elapsed.TotalMilliseconds, request.Interactive, focus.Position, focus.Distance);
     }
 
@@ -350,18 +528,38 @@ internal sealed class ToolpathRenderWorker : IDisposable
     }
 
     private static void WalkVisibleBlocks(IReadOnlyList<ToolpathSegment> segments, IReadOnlyList<SourceBlock> blocks,
-        Func<SourceBlock, bool> visible, CancellationToken token, Action<Vector3D, bool> start, Action<Vector3D> add)
+        Func<SourceBlock, bool> visible, CancellationToken token, Action<Vector3D, bool> start, Action<Vector3D> add,
+        PreviewVertex[]?[]? chunks = null)
     {
         Vector3D previous = default;
         bool hadPrevious = false, wasRapid = false;
-        foreach (var block in blocks)
+        for (int blockIndex = 0; blockIndex < blocks.Count; blockIndex++)
         {
             token.ThrowIfCancellationRequested();
+            var block = blocks[blockIndex];
             if (!visible(block))
             {
                 // Restart when the source re-enters view. Never join across hidden or disconnected
                 // geometry. Rapid dash phase restarts here, but every visible stroke remains intact.
                 hadPrevious = false;
+                continue;
+            }
+            if (chunks?[blockIndex] is { } chunk)
+            {
+                foreach (var vertex in chunk)
+                {
+                    if (vertex.StartsStroke)
+                    {
+                        // A cache boundary preserves its endpoint but is not a source stroke
+                        // boundary. Continue the screen reducer and dash phase through it.
+                        if (!hadPrevious || wasRapid != vertex.Rapid || vertex.Position != previous)
+                            start(vertex.Position, vertex.Rapid);
+                    }
+                    else add(vertex.Position);
+                    previous = vertex.Position;
+                    hadPrevious = true;
+                    wasRapid = vertex.Rapid;
+                }
                 continue;
             }
             for (int index = block.First; index < block.First + block.Count; index++)
@@ -453,6 +651,12 @@ internal sealed class ToolpathRenderWorker : IDisposable
         int roundedHeight = (int)Math.Ceiling(logicalHeight * nominalPixelScale);
         var projectionRequest = new Request(projectionProgram, new Vector3D(10, -20, 3), right, up,
             37.5, 23.75, -17.25, logicalWidth, logicalHeight, true, CancellationToken.None, CancellationToken.None);
+        using (var worker = new ToolpathRenderWorker())
+        {
+            var scaled = worker.RenderAsync(projectionRequest with { Width = 320, Height = 240, DeviceScaleX = 1.5, DeviceScaleY = 1.5 }).GetAwaiter().GetResult();
+            Check(scaled.Cuts.PixelWidth == 480 && scaled.Rapids.PixelHeight == 360,
+                "small CPU previews use the full device resolution at 150% scale during a drag");
+        }
         double roundTripError = 0;
         foreach (var offset in new[] { (X: 0d, Y: 0d), (X: -499d, Y: 349d), (X: 499d, Y: -349d), (X: 17.25, Y: -88.75) })
         {
@@ -593,6 +797,8 @@ internal sealed class ToolpathRenderWorker : IDisposable
             "pixel raster retains visible endpoints");
         Check(pixels[(10 * 20) * 4 + 3] > 0 && pixels[(10 * 20 + 19) * 4 + 3] > 0,
             "very long offscreen segments clip to a bounded viewport without losing their crossing");
+        ValidateRapidPixelConversion(Check);
+        ValidatePartialPaths(Check);
         return checks;
     }
 
@@ -669,13 +875,47 @@ internal sealed class ToolpathRenderWorker : IDisposable
         }
     }
 
-    /// <summary>Cancelable antialiased coverage rasterization; native WPF never sees the huge path.</summary>
-    private sealed class PathRaster(int width, int height, double pixelScale, CancellationToken token)
+    // Coverage has only 256 values. Retain the exact premultiplied BGRA color for
+    // each one instead of repeating three color conversions for every viewport pixel.
+    private static readonly uint[] RapidColors = Enumerable.Range(0, 256).Select(alpha =>
+        (uint)((199 * alpha + 127) / 255) | ((uint)((184 * alpha + 127) / 255) << 8)
+        | ((uint)((165 * alpha + 127) / 255) << 16) | ((uint)alpha << 24)).ToArray();
+
+    private static void CopyRapidCoverage(ReadOnlySpan<byte> coverage, Span<byte> pixels)
     {
-        private readonly byte[] _cuts = new byte[width * height];
+        var destination = MemoryMarshal.Cast<byte, uint>(pixels);
+        for (int first = 0; first < coverage.Length; first += 256)
+        {
+            int count = Math.Min(256, coverage.Length - first);
+            var block = coverage.Slice(first, count);
+            var target = destination.Slice(first, count);
+            // Most rapid layers contain large empty regions. Test whole blocks with
+            // the runtime's vectorized search and still overwrite every output pixel.
+            if (block.IndexOfAnyExcept((byte)0) < 0) target.Clear();
+            else for (int index = 0; index < count; index++) target[index] = RapidColors[block[index]];
+        }
+    }
+
+    /// <summary>Cancelable antialiased coverage rasterization; native WPF never sees the huge path.</summary>
+    private sealed partial class PathRaster(int width, int height, double pixelScale, CancellationToken token,
+        bool tightenRows = false, bool rapidOnly = false)
+    {
+        private readonly byte[] _cuts = rapidOnly ? [] : new byte[width * height];
         private readonly byte[] _rapids = new byte[width * height];
         private int _operations;
         internal int SegmentCount { get; private set; }
+        internal int CutCoverageBytes => _cuts.Length;
+
+        internal void SetCancellation(CancellationToken value) => token = value;
+
+        internal void ClearRapids()
+        {
+            Array.Clear(_rapids);
+            SegmentCount = 0;
+            _operations = 0;
+        }
+
+        internal void CopyRapidPixels(byte[] pixels) => CopyRapidCoverage(_rapids, pixels);
 
         internal void DrawLine(double x0, double y0, double x1, double y1, bool rapid, ref double dashDistance)
         {
@@ -707,6 +947,16 @@ internal sealed class ToolpathRenderWorker : IDisposable
             double slope = Math.Abs(dx) > 0.000001 ? dy / dx : 0;
             double cosine = Math.Abs(dx) / length;
             double support = (halfWidth + 0.5) / Math.Max(0.707, cosine);
+            double coordinateBound = Math.Max(width, height) + 4d;
+            // The existing support already encloses the infinite line's coverage band.
+            // Floor/ceiling add an extra zero-coverage row on either side. Keep a full
+            // 1/1024-pixel guard (well beyond double roundoff at these bounded sizes),
+            // and retain the original traversal for unusual scales/clipped coordinates.
+            const double rowGuard = 1d / 1024;
+            bool useTightRows = tightenRows && pixelScale > 0 && pixelScale <= 8
+                && width <= 16384 && height <= 16384
+                && Math.Abs(x0) <= coordinateBound && Math.Abs(y0) <= coordinateBound
+                && Math.Abs(x1) <= coordinateBound && Math.Abs(y1) <= coordinateBound;
             for (int x = (int)Math.Floor(x0 - halfWidth); x <= (int)Math.Ceiling(x1 + halfWidth); x++)
             {
                 if ((_operations++ & 4095) == 0) token.ThrowIfCancellationRequested();
@@ -714,7 +964,9 @@ internal sealed class ToolpathRenderWorker : IDisposable
                 double travelled = (reversed ? 1 - along : along) * length;
                 if (rapid && ((phase + travelled) / pixelScale) % 7 >= 4) continue;
                 double y = y0 + (x - x0) * slope;
-                for (int row = (int)Math.Floor(y - support); row <= (int)Math.Ceiling(y + support); row++)
+                int firstRow = (int)(useTightRows ? Math.Ceiling(y - support - rowGuard) : Math.Floor(y - support));
+                int lastRow = (int)(useTightRows ? Math.Floor(y + support + rowGuard) : Math.Ceiling(y + support));
+                for (int row = firstRow; row <= lastRow; row++)
                 {
                     double t = Math.Clamp(((x - x0) * dx + (row - y0) * dy) / (length * length), 0, 1);
                     double px = x0 + t * dx, py = y0 + t * dy;
@@ -767,7 +1019,7 @@ internal sealed class ToolpathRenderWorker : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            _pending?.Completion.TrySetCanceled();
+            _pending?.Cancel();
             _pending = null;
             _signal.Set();
         }

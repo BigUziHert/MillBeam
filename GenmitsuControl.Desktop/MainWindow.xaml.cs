@@ -47,6 +47,7 @@ public partial class MainWindow : Window
     private bool _displayInches;
     private readonly Dictionary<ComboBox, (double Millimeters, string DisplayText)> _unitValues = new();
     private readonly Dictionary<ComboBox, Dictionary<string, double>> _unitPresets = new();
+    private sealed record UnitPreset(string InputText, string DisplayText, double Millimeters);
     private bool _closing;
     private bool _allowClose;
     private bool _usingSimulator;
@@ -60,7 +61,10 @@ public partial class MainWindow : Window
         InitializeComponent();
         InitializeJobWorkspace();
         ConsoleExpander.Expanded += (_, _) => FlushConsoleOutput();
-        UpdateUnitInputs(new[] { 1d, 500d, 1d, 500d });
+        foreach (var picker in UnitInputs)
+            picker.CustomInputChanged += (_, _) => _unitValues.Remove(picker);
+        // Built-in defaults are selected presets; only user edits are custom values.
+        UpdateUnitInputs(new[] { 1d, 500d, 1d, 500d }, new int?[] { 0, 2, 0, 2 });
         RefreshPorts();
         AppendLog("Ready. Connect to a GRBL 1.1 controller, or select Simulator to explore.");
         RenderState();
@@ -142,7 +146,7 @@ public partial class MainWindow : Window
 
     private async void Disconnect_Click(object sender, RoutedEventArgs e)
     {
-        if (_controller is null) return;
+        if (_controller is null || !ConfirmJobInterruption("disconnect")) return;
         try
         {
             // Disconnection remains available while an operation is pending.
@@ -152,6 +156,19 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) { ShowError(ex); }
         finally { RenderState(); }
+    }
+
+    private bool ConfirmJobInterruption(string action) => _controller?.Job.IsActive != true ||
+        MessageBox.Show(this, $"Stop the active job and {action}? MillBeam will request feed hold, reset GRBL, and release the connection. The job cannot be resumed.",
+            "Active G-code job", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+
+    private bool ConfirmUnlock() => MessageBox.Show(this,
+        "Unlock the controller alarm? Position may have been lost. Inspect the machine and verify its position and work zero before moving.",
+        "Unlock GRBL alarm", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+
+    private async void Unlock_Click(object sender, RoutedEventArgs e)
+    {
+        if (ConfirmUnlock()) await RunUiAsync(() => Controller.UnlockAlarmAsync());
     }
 
     private async Task RunUiAsync(Func<Task> operation)
@@ -170,12 +187,22 @@ public partial class MainWindow : Window
     private async void Laser_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() => Controller.SwitchModeAsync(true));
     private async void SetDatum_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() => Controller.SetWorkDatumAsync());
     private async void ClearDatum_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() => Controller.ClearWorkDatumAsync());
-    private async void Home_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() => Controller.HomeAsync());
+    private async void Home_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() =>
+    {
+        WorkZeroCheck.IsChecked = false;
+        return Controller.HomeAsync();
+    });
     private async void Work_Click(object sender, RoutedEventArgs e) => await RunUiAsync(() =>
-        Controller.MoveToWorkZeroAsync(ReadMillimeters(FeedPicker, "Work return XY feed", 10000)));
+    {
+        WorkZeroCheck.IsChecked = false;
+        return Controller.MoveToWorkZeroAsync(ReadMillimeters(FeedPicker, "Work return XY feed", 10000),
+            clearanceZ: PositiveNumber(WorkClearance.Text, "Work return clearance Z in mm", 1000),
+            zFeed: ReadMillimeters(ZFeedPicker, "Work return Z feed", 10000));
+    });
 
     private async void Jog_Click(object sender, RoutedEventArgs e) => await RunUiAsync(async () =>
     {
+        WorkZeroCheck.IsChecked = false;
         var direction = (string)((Button)sender).Tag;
         bool z = direction.StartsWith('Z');
         double distance = ReadMillimeters(z ? ZDistancePicker : DistancePicker, z ? "Z jog distance" : "XY jog distance", 100);
@@ -184,7 +211,7 @@ public partial class MainWindow : Window
         await Controller.JogAsync(Axis('X'), Axis('Y'), Axis('Z'), feed);
     });
 
-    private ComboBox[] UnitInputs => new[] { DistancePicker, FeedPicker, ZDistancePicker, ZFeedPicker };
+    private JogPresetPicker[] UnitInputs => new[] { DistancePicker, FeedPicker, ZDistancePicker, ZFeedPicker };
     private string UnitSymbol => _displayInches ? "in" : "mm";
     private string FormatInput(double millimeters) => (millimeters / (_displayInches ? 25.4 : 1)).ToString("0.########", CultureInfo.CurrentCulture);
 
@@ -192,9 +219,10 @@ public partial class MainWindow : Window
     {
         string text = picker.Text.Trim();
         double value;
-        // Keep canonical physical values for displayed conversions and presets.
-        // Merely switching units never rounds a distance or feed cumulatively.
-        if (_unitValues.TryGetValue(picker, out var saved) && text == saved.DisplayText) value = saved.Millimeters;
+        // Explicit selections use the displayed preset's actual physical value.
+        // Custom conversions reuse the canonical value until the editor changes.
+        if (picker is JogPresetPicker { PresetIndex: int index } && picker.Items[index] is UnitPreset selected) value = selected.Millimeters;
+        else if (_unitValues.TryGetValue(picker, out var saved) && text == saved.DisplayText) value = saved.Millimeters;
         else if (_unitPresets.TryGetValue(picker, out var presets) && presets.TryGetValue(text, out var preset)) value = preset;
         else value = PositiveNumber(text, name, maximum / (_displayInches ? 25.4 : 1)) * (_displayInches ? 25.4 : 1);
         if (!double.IsFinite(value) || value <= 0 || value > maximum + 1e-9)
@@ -203,27 +231,46 @@ public partial class MainWindow : Window
         return value;
     }
 
-    private void UpdateUnitInputs(double[] values)
+    private void UpdateUnitInputs(double[] values, int?[]? presetIndices = null)
     {
         var inputs = UnitInputs;
         for (int i = 0; i < inputs.Length; i++)
         {
             var picker = inputs[i];
             // Distance and feed menus have useful native increments for each display unit.
-            // Keep all stored values in millimeters; changing menus does not alter
-            // the physical distance already entered in the editable field.
-            double[] presets = i % 2 == 1
+            // Explicit menu choices pair by position across units. Custom entries
+            // retain their canonical physical value, even when they match a preset.
+            bool isFeed = i % 2 == 1;
+            double[] presets = isFeed
                 ? (_displayInches ? new[] { 5d, 12d, 20d, 40d, 60d, 78d }.Select(inches => inches * 25.4).ToArray()
-                                  : new[] { 100d, 300d, 500d, 1000d, 1500d, 2000d })
+                                  : new[] { 125d, 300d, 500d, 1000d, 1500d, 2000d })
                 : _displayInches
-                    ? (i == 2 ? new[] { .03125, .0625, .125, .25, .5, 1 }
-                              : new[] { .03125, .0625, .125, .25, .5, 1, 2 }).Select(inches => inches * 25.4).ToArray()
-                    : i == 2 ? new[] { .1, .25, 1, 5, 10, 25 } : new[] { .1, 1, 5, 10, 25, 50 };
-            _unitPresets[picker] = presets.ToDictionary(FormatInput, value => value);
-            picker.ItemsSource = _unitPresets[picker].Keys.ToArray();
-            string text = FormatInput(values[i]);
-            picker.Text = text;
-            _unitValues[picker] = (values[i], text);
+                    ? new[] { .03125, .0625, .125, .25, .5, 1, 2 }.Select(inches => inches * 25.4).ToArray()
+                    : new[] { 1d, 2d, 3d, 6d, 13d, 25d, 50d };
+            var items = presets.Select(value =>
+            {
+                string input = FormatInput(value);
+                string label = input;
+                if (_displayInches && !isFeed)
+                {
+                    string? fraction = (value / 25.4) switch
+                    {
+                        .03125 => "1/32", .0625 => "1/16", .125 => "1/8", .25 => "1/4", .5 => "1/2", _ => null
+                    };
+                    label = fraction is null ? $"{input}″" : $"{input}″ ({fraction}″)";
+                }
+                return new UnitPreset(input, label, value);
+            }).ToArray();
+            _unitPresets[picker] = items.ToDictionary(item => item.DisplayText, item => item.Millimeters);
+            // Preserve annotations for selections and numeric text for custom input.
+            picker.DisplayMemberPath = nameof(UnitPreset.DisplayText);
+            TextSearch.SetTextPath(picker, nameof(UnitPreset.DisplayText));
+            picker.ItemsSource = items;
+            int? presetIndex = presetIndices?[i];
+            double value = presetIndex is int selectedIndex ? items[selectedIndex].Millimeters : values[i];
+            string text = presetIndex is int labelIndex ? items[labelIndex].DisplayText : FormatInput(value);
+            picker.RestoreInput(text, presetIndex);
+            _unitValues[picker] = (value, text);
             string axis = i < 2 ? "XY" : "Z";
             System.Windows.Automation.AutomationProperties.SetName(picker, $"{axis} jog {(i % 2 == 0 ? "distance" : "feed")} in {(_displayInches ? "inches" : "millimeters")}{(i % 2 == 1 ? " per minute" : "")}");
         }
@@ -237,8 +284,9 @@ public partial class MainWindow : Window
             // place for correction rather than being replaced with a default.
             var values = UnitInputs.Select((picker, index) => ReadMillimeters(picker,
                 $"{(index < 2 ? "XY" : "Z")} jog {(index % 2 == 0 ? "distance" : "feed")}", index % 2 == 0 ? 100 : 10000)).ToArray();
+            var presetIndices = UnitInputs.Select(picker => picker.PresetIndex).ToArray();
             _displayInches = !_displayInches;
-            UpdateUnitInputs(values);
+            UpdateUnitInputs(values, presetIndices);
             _localError = null;
             RenderState();
         }
@@ -297,6 +345,7 @@ public partial class MainWindow : Window
     {
         string command = CommandInput.Text.Trim();
         if (string.IsNullOrEmpty(command)) return;
+        if (string.Concat(command.Where(c => !char.IsWhiteSpace(c))).Equals("$X", StringComparison.OrdinalIgnoreCase) && !ConfirmUnlock()) return;
         await RunUiAsync(async () => { await Controller.SendConsoleAsync(command); CommandInput.Clear(); });
     }
 
@@ -463,6 +512,9 @@ public partial class MainWindow : Window
         MillingButton.IsEnabled = LaserButton.IsEnabled = SetDatumButton.IsEnabled = ClearDatumButton.IsEnabled = canMutate;
         JogPad.IsEnabled = ZJogPad.IsEnabled = canMutate;
         HomeButton.IsEnabled = connected && !busy && !paused && !pausing && (s!.IsIdle || s.State.StartsWith("Alarm", StringComparison.OrdinalIgnoreCase));
+        UnlockButton.Visibility = connected && s!.State == "Alarm" ? Visibility.Visible : Visibility.Collapsed;
+        UnlockButton.IsEnabled = !busy;
+        WorkButton.Visibility = UnlockButton.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         WorkButton.IsEnabled = canMutate;
         StopButton.IsEnabled = connected;
         CancelJogButton.IsEnabled = connected && _controller?.Job.IsActive != true;
@@ -536,7 +588,7 @@ public partial class MainWindow : Window
     {
         if (_allowClose) return;
         e.Cancel = true;
-        if (_closing) return;
+        if (_closing || !ConfirmJobInterruption("close MillBeam")) return;
         _closing = true;
         IsEnabled = false;
         _uiTimer.Stop();
@@ -672,13 +724,107 @@ public partial class MainWindow : Window
                 if (caption.ActualHeight > 24 || caption.ActualWidth < 110)
                     throw new InvalidOperationException($"Jog input caption is cramped in {state}: {caption.Name} {caption.RenderSize}.");
             AssertCommandTextFits(state);
+            AssertStepPresetTextFits(state);
+            AssertJogPresetMenusFit(state);
         }
-        void Capture(string name)
+        void AssertJogPresetMenusFit(string state)
+        {
+            foreach (var picker in UnitInputs.Where(picker => picker.IsEnabled))
+            {
+                ReadMillimeters(picker, "menu layout input", picker == DistancePicker || picker == ZDistancePicker ? 100 : 10000);
+                string previous = picker.Text;
+                int? previousPreset = picker.PresetIndex;
+                var saved = _unitValues[picker];
+                try
+                {
+                    picker.SelectedIndex = picker.Items.Count - 1;
+                    picker.IsDropDownOpen = true;
+                    var popup = (System.Windows.Controls.Primitives.Popup)picker.Template.FindName("PART_Popup", picker);
+                    var menu = (Border)popup.Child;
+                    var scroll = (ScrollViewer)menu.Child;
+                    menu.UpdateLayout();
+                    scroll.ScrollToBottom();
+                    menu.UpdateLayout();
+                    var viewport = (ScrollContentPresenter)scroll.Template.FindName("PART_ScrollContentPresenter", scroll);
+                    var lastItem = (ComboBoxItem)picker.ItemContainerGenerator.ContainerFromIndex(picker.Items.Count - 1);
+                    Rect itemBounds = lastItem.TransformToAncestor(menu).TransformBounds(new Rect(lastItem.RenderSize));
+                    Rect viewportBounds = viewport.TransformToAncestor(menu).TransformBounds(new Rect(viewport.RenderSize));
+                    double bottomGap = viewportBounds.Bottom - itemBounds.Bottom;
+                    if (state is "disconnected default window" or "inch controls default window")
+                        Capture($"MillBeam-{picker.Name}-{UnitSymbol}-menu-bottom.png", menu);
+                    Assert(itemBounds.Top >= viewportBounds.Top - .75 && bottomGap >= -.75 && bottomGap <= 1,
+                        $"{state}: {picker.Name} {UnitSymbol} final preset is fully visible with no blank trailing area (gap {bottomGap:0.##} DIP)");
+                    Assert(picker.Text == ((UnitPreset)picker.Items[^1]).DisplayText
+                        && ReadMillimeters(picker, "last preset", picker == DistancePicker || picker == ZDistancePicker ? 100 : 10000)
+                            == ((UnitPreset)picker.Items[^1]).Millimeters,
+                        $"{state}: {picker.Name} last preset remains selectable with its exact physical value");
+                }
+                finally
+                {
+                    picker.IsDropDownOpen = false;
+                    picker.RestoreInput(previous, previousPreset);
+                    _unitValues[picker] = saved;
+                }
+            }
+        }
+        void AssertStepPresetTextFits(string state)
+        {
+            if (!_displayInches) return;
+            foreach (var picker in new[] { DistancePicker, ZDistancePicker })
+            {
+                ReadMillimeters(picker, "step layout input", 100);
+                string previous = picker.Text;
+                int? previousPreset = picker.PresetIndex;
+                var saved = _unitValues[picker];
+                try
+                {
+                    // Exercise the longest annotated choice through real selection.
+                    picker.SelectedIndex = 0;
+                    UpdateLayout();
+                    var input = (TextBox)picker.Template.FindName("PART_EditableTextBox", picker);
+                    input.CaretIndex = 0;
+                    input.ScrollToHome();
+                    UpdateLayout();
+                    var host = (ScrollViewer)input.Template.FindName("PART_ContentHost", input);
+                    var presenter = (ScrollContentPresenter)host.Template.FindName("PART_ScrollContentPresenter", host);
+                    Rect viewport = presenter.TransformToAncestor(input).TransformBounds(new Rect(presenter.RenderSize));
+                    Rect first = input.GetRectFromCharacterIndex(0);
+                    Rect last = input.GetRectFromCharacterIndex(input.Text.Length - 1, true);
+                    Assert(!first.IsEmpty && !last.IsEmpty && first.Left >= viewport.Left - .75
+                        && last.Right <= viewport.Right + .75 && first.Top >= viewport.Top - .75 && last.Bottom <= viewport.Bottom + .75,
+                        $"{state}: {picker.Name} selected decimal and fraction fit their editable viewport (text {first} to {last}; viewport {viewport})");
+                    picker.IsDropDownOpen = true;
+                    var popup = (System.Windows.Controls.Primitives.Popup)picker.Template.FindName("PART_Popup", picker);
+                    var menu = (FrameworkElement)popup.Child;
+                    menu.UpdateLayout();
+                    var item = (ComboBoxItem)picker.ItemContainerGenerator.ContainerFromIndex(0);
+                    var border = (Border)item.Template.FindName("ItemBorder", item);
+                    var content = (ContentPresenter)border.Child;
+                    string label = ((UnitPreset)picker.Items[0]).DisplayText;
+                    var text = new FormattedText(label, CultureInfo.CurrentCulture, picker.FlowDirection,
+                        new Typeface(picker.FontFamily, picker.FontStyle, picker.FontWeight, picker.FontStretch),
+                        picker.FontSize, picker.Foreground, VisualTreeHelper.GetDpi(picker).PixelsPerDip);
+                    Assert(content.ActualWidth >= text.WidthIncludingTrailingWhitespace - 1
+                        && content.ActualHeight >= text.Height - 1,
+                        $"{state}: {picker.Name} dropdown fits the complete decimal and fraction label");
+                    if (state == "inch controls default window") Capture($"MillBeam-{picker.Name}-presets.png", menu);
+                    picker.IsDropDownOpen = false;
+                    if (state == "inch controls default window") Capture($"MillBeam-{picker.Name}-selected.png");
+                }
+                finally
+                {
+                    picker.IsDropDownOpen = false;
+                    picker.RestoreInput(previous, previousPreset);
+                    _unitValues[picker] = saved;
+                }
+            }
+        }
+        void Capture(string name, FrameworkElement? element = null)
         {
             FitLayout();
             UpdateLayout();
-            var visual = (Visual)Content;
-            var size = ((FrameworkElement)Content).RenderSize;
+            var visual = element ?? (FrameworkElement)Content;
+            var size = visual.RenderSize;
             var bitmap = new RenderTargetBitmap((int)Math.Ceiling(size.Width), (int)Math.Ceiling(size.Height), 96, 96, PixelFormats.Pbgra32);
             bitmap.Render(visual);
             var png = new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(bitmap));
@@ -716,6 +862,11 @@ public partial class MainWindow : Window
         Assert(SendMessage(handle, 0x007F, (IntPtr)1, IntPtr.Zero) != IntPtr.Zero && SendMessage(handle, 0x007F, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero,
             "Windows receives both large and small MillBeam window icons");
         Assert(ModePanel.Visibility == Visibility.Collapsed && ConnectionBadge.Text == "DISCONNECTED", "Disconnected header has one connection indicator");
+        UpdateLayout();
+        stableBounds = stationaryControls.Select(Bounds).ToArray();
+        // Run before layout/menu checks select any dropdown item: this is the
+        // untouched launch -> units toggle sequence, including template startup.
+        RunStartupPresetSmokeTests(Assert, Click, name => Capture(name));
         AssertFits("disconnected default window");
         stableBounds = stationaryControls.Select(Bounds).ToArray();
         LayoutUpdated += watchLayout;
@@ -793,27 +944,38 @@ public partial class MainWindow : Window
         DistancePicker.Text = "12.345678"; FeedPicker.Text = "789.123456";
         ZDistancePicker.Text = "3.456789"; ZFeedPicker.Text = "123.456789";
         double[] physicalInputs = { 12.345678, 789.123456, 3.456789, 123.456789 };
-        Assert(_unitPresets[ZDistancePicker].Values.SequenceEqual(new[] { .1, .25, 1, 5, 10, 25 })
-            && _unitPresets[DistancePicker].Values.SequenceEqual(new[] { .1, 1, 5, 10, 25, 50 }),
-            "Metric XY and Z step menus use 25 millimeters instead of 25.4");
-        Assert(new[] { FeedPicker, ZFeedPicker }.All(picker => _unitPresets[picker].Values.SequenceEqual(new[] { 100d, 300d, 500d, 1000d, 1500d, 2000d })),
-            "Both feed lists are exactly 100, 300, 500, 1000, 1500 and 2000 millimeters per minute");
+        Assert(new[] { DistancePicker, ZDistancePicker }.All(picker =>
+            _unitPresets[picker].Values.SequenceEqual(new[] { 1d, 2d, 3d, 6d, 13d, 25d, 50d })),
+            "Both metric step menus are exactly 1, 2, 3, 6, 13, 25 and 50 millimeters");
+        Assert(new[] { FeedPicker, ZFeedPicker }.All(picker => _unitPresets[picker].Values.SequenceEqual(new[] { 125d, 300d, 500d, 1000d, 1500d, 2000d })),
+            "Both feed lists are exactly 125, 300, 500, 1000, 1500 and 2000 millimeters per minute");
         var settingsBeforeUnits = Controller.Snapshot.Settings.ToDictionary(pair => pair.Key, pair => pair.Value);
         int unitLogStart = _log.Length;
         for (int roundtrip = 0; roundtrip < 3; roundtrip++)
         {
             Click(UnitsButton);
-            string customZText = ZDistancePicker.Text;
-            ZDistancePicker.Text = _unitPresets[ZDistancePicker].Keys.First();
             string InchPreset(double value) => value.ToString("0.########", CultureInfo.CurrentCulture);
-            Assert(_unitPresets[DistancePicker].Keys.SequenceEqual(new[] { .03125, .0625, .125, .25, .5, 1, 2 }.Select(InchPreset))
-                && _unitPresets[ZDistancePicker].Keys.SequenceEqual(new[] { .03125, .0625, .125, .25, .5, 1 }.Select(InchPreset))
-                && Math.Abs(ReadMillimeters(ZDistancePicker, "1/32 inch preset", 100) - .79375) < 1e-12,
-                "Separate inch step menus match the requested increments and 1/32 inch converts to 0.79375 millimeters");
-            ZDistancePicker.Text = customZText;
-            // Restore the canonical custom value because this test intentionally
-            // selected a different preset between the two unit-toggle clicks.
-            _unitValues[ZDistancePicker] = (physicalInputs[2], customZText);
+            double[] inchSteps = { .03125, .0625, .125, .25, .5, 1, 2 };
+            string[] fractionLabels = { " (1/32″)", " (1/16″)", " (1/8″)", " (1/4″)", " (1/2″)", "", "" };
+            foreach (var picker in new[] { DistancePicker, ZDistancePicker })
+            {
+                string customText = picker.Text;
+                var saved = _unitValues[picker];
+                Assert(picker.Items.Cast<UnitPreset>().Select(item => item.DisplayText).SequenceEqual(
+                    inchSteps.Select((value, index) => InchPreset(value) + "″" + fractionLabels[index])),
+                    $"{picker.Name}: inch menu shows decimal values with fractions through 2 inches");
+                for (int index = 0; index < inchSteps.Length; index++)
+                {
+                    picker.SelectedIndex = index;
+                    Assert(picker.Text == InchPreset(inchSteps[index]) + "″" + fractionLabels[index]
+                        && Math.Abs(ReadMillimeters(picker, "inch preset", 100) - inchSteps[index] * 25.4) < 1e-12,
+                        $"{picker.Name}: selecting inch preset {index + 1} retains its annotated label and exact millimeter conversion");
+                }
+                // Restore the custom value after deliberately selecting each preset.
+                picker.SelectedIndex = -1;
+                picker.Text = customText;
+                _unitValues[picker] = saved;
+            }
             Assert(_displayInches && MachineHeader.Text == "Machine (in)" && StoredOffsetHeader.Text.EndsWith("(in)") && FeedLabel.Text.Contains("in/min") && ZDistanceLabel.Text.EndsWith("(in)"),
                 "Inch display updates coordinate, XY and Z labels");
             var machine = Controller.Snapshot.MachinePosition!;
@@ -828,13 +990,30 @@ public partial class MainWindow : Window
             Assert(!_displayInches && UnitInputs.Select((picker, index) => Math.Abs(ReadMillimeters(picker, "roundtrip", index % 2 == 0 ? 100 : 10000) - physicalInputs[index]) < 1e-10).All(match => match),
                 "Millimeter/inch roundtrip preserves all four custom physical inputs without drift");
         }
+        DistancePicker.Text = "25"; FeedPicker.Text = "125";
+        ZDistancePicker.Text = "0.1"; ZFeedPicker.Text = "300";
+        double[] unsnappedInputs = { 25d, 125d, .1, 300d };
+        for (int toggle = 0; toggle < 6; toggle++)
+        {
+            Click(UnitsButton);
+            Assert(UnitInputs.Select((picker, index) => Math.Abs(ReadMillimeters(picker, "native preset roundtrip",
+                index % 2 == 0 ? 100 : 10000) - unsnappedInputs[index]) < 1e-12).All(match => match),
+                "Unit changes preserve native metric presets and custom 0.1 mm without snapping to nearby inch presets");
+        }
         Assert(! _log.ToString()[unitLogStart..].Contains("> ") && Controller.Snapshot.Settings.All(pair => settingsBeforeUnits[pair.Key] == pair.Value),
             "Display-unit toggles send no commands and change no controller settings");
         Click(UnitsButton);
         Assert(new[] { FeedPicker, ZFeedPicker }.All(picker =>
             _unitPresets[picker].Keys.SequenceEqual(new[] { "5", "12", "20", "40", "60", "78" })
+            && picker.Items.Cast<UnitPreset>().All(item => item.DisplayText == item.InputText)
             && _unitPresets[picker].Values.SequenceEqual(new[] { 5d, 12d, 20d, 40d, 60d, 78d }.Select(value => value * 25.4))),
             "Both inch feed menus use 5, 12, 20, 40, 60 and 78 in/min with exact millimeter conversion");
+        DistancePicker.SelectedIndex = 5; ZDistancePicker.SelectedIndex = 6;
+        Click(UnitsButton);
+        Assert(ReadMillimeters(DistancePicker, "one inch pair", 100) == 25 && ReadMillimeters(ZDistancePicker, "two inch pair", 100) == 50,
+            "Selected 1 and 2 inch steps pair with 25 and 50 mm using their actual metric values");
+        Click(UnitsButton);
+        Assert(DistancePicker.Text == "1″" && ZDistancePicker.Text == "2″", "Independent whole-inch steps survive a metric roundtrip");
         DistancePicker.Text = "0.1"; FeedPicker.Text = "20";
         ZDistancePicker.Text = "0.025"; ZFeedPicker.Text = "5";
         int inchJogLogStart = _log.Length;
@@ -850,7 +1029,7 @@ public partial class MainWindow : Window
         Capture("MillBeam-inches-preview.png");
         await CheckDesktopSizes("inch controls");
         Click(WorkButton); await WaitReady();
-        Assert(_log.ToString().Contains("G21 G90 G54 G1 X0 Y0 Z0 F508"), "Work return uses the converted XY feed while Z feed remains independent");
+        Assert(_log.ToString().Contains("G21 G90 G54 G1 X0 Y0 F508") && _log.ToString().Contains("G21 G90 G54 G1 Z0 F127"), "Work return uses separate converted XY and Z feeds");
         var cultureBefore = CultureInfo.CurrentCulture;
         try
         {
@@ -867,8 +1046,9 @@ public partial class MainWindow : Window
         DistancePicker.Text = "0.1";
         Click(UnitsButton);
         Assert(!_displayInches && _localError is null, "Corrected input allows switching back to millimeters");
+        await RunJogPresetSmokeTestsAsync(Assert, Click, () => WaitReady(), WaitUntil);
         _activeSimulator!.MotionDuration = TimeSpan.FromSeconds(3);
-        DistancePicker.Text = "1"; FeedPicker.Text = "500";
+        DistancePicker.SelectedIndex = 0; FeedPicker.SelectedIndex = 2;
         var positiveX = JogPad.Children.OfType<Button>().Single(button => (string)button.Tag == "X+");
         var jogStart = Controller.Snapshot.MachinePosition!;
         UpdateLayout();
@@ -901,6 +1081,9 @@ public partial class MainWindow : Window
         Click(UnitsButton);
         Assert(Controller.Snapshot.IsJogPaused && Controller.Snapshot.CanResumeJog && PauseJogButton.Content.ToString() == "Resume"
             && ! _log.ToString()[pausedUnitLogStart..].Contains("> "), "Changing display units while paused preserves the saved jog and sends no command");
+        Assert(ReadMillimeters(DistancePicker, "paused paired step", 100) == .79375
+            && ReadMillimeters(FeedPicker, "paused paired feed", 10000) == 508,
+            "Paused unit change pairs the input presets for subsequent jogs");
         AssertPauseLayout("Paused unit change");
         Click(PauseJogButton);
         AssertPauseLayout("Resume requested");
@@ -909,6 +1092,8 @@ public partial class MainWindow : Window
         await WaitUntil(() => Controller.Snapshot.IsIdle && !Controller.Snapshot.Busy, "Resumed jog finishes");
         Assert(Controller.Snapshot.MachinePosition is { } finished && Math.Abs(finished.X - jogStart.X - 1) < .003 && Math.Abs(finished.Y - jogStart.Y) < .003 && Math.Abs(finished.Z - jogStart.Z) < .003,
             "Resume reaches original target instead of repeating the full distance");
+        Assert(_log.ToString()[pausedUnitLogStart..].Contains("F500"),
+            "Resume retains captured feed 500 despite the paired input now displaying 20 in/min (508 mm/min)");
         Assert(PauseJogButton.Content.ToString() == "Pause" && !PauseJogButton.IsEnabled, "Completed jog has no remaining Resume action");
         Click(UnitsButton);
         Click(positiveX); await WaitReady();
