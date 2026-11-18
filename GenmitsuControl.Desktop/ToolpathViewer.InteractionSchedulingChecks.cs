@@ -79,9 +79,9 @@ public sealed partial class ToolpathViewer
                 sharedWaiter ??= viewer._renderTask;
                 retainedOneWaiter &= ReferenceEquals(sharedWaiter, viewer._renderTask);
             }
-            Check(viewer.GeometryVisualInvalidationCount == visualInvalidations
+            Check(viewer.GeometryVisualInvalidationCount == visualInvalidations + 1
                 && viewer.RenderVisualCount == renderVisuals,
-                "1,025 wide reversals invalidate the latest camera without synchronously rebuilding the scene per packet");
+                "1,025 wide reversals wake WPF once and keep the latest camera without rebuilding the scene per packet");
             Check(retainedOneWaiter && viewer.RenderPending
                 && viewer.GetPublishedPathCamera() == published && viewer.PublishedViewVersion == publishedVersion,
                 "the reversal burst preserves its existing task and displayed camera until WPF can publish the latest view");
@@ -117,9 +117,20 @@ public sealed partial class ToolpathViewer
             {
                 Check(!viewer.IsMouseCaptured
                     && !viewer.CanBrieflyWaitForGpuCompositor(),
-                    "interactive GPU rendering cannot request a compositor wait without mouse capture");
+                    "uncaptured orbit leaves compositor polling nonblocking");
             }
             finally { viewer._interactiveRender = settledInteractive; }
+
+            viewer.ZoomWheel(-120, new Point(viewer.ActualWidth / 2, viewer.ActualHeight / 2));
+            Check(!viewer.IsMouseCaptured && viewer.CanBrieflyWaitForGpuCompositor(),
+                "wheel zoom can make one bounded cut-surface wait without capturing the mouse");
+            viewer.PanInteractive(1, 0);
+            Check(!viewer.CanBrieflyWaitForGpuCompositor(),
+                "the next non-wheel gesture clears the wheel wait policy");
+            viewer.ZoomWheel(120, new Point(viewer.ActualWidth / 2, viewer.ActualHeight / 2));
+            await viewer.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            Check(!viewer.CanBrieflyWaitForGpuCompositor(),
+                "full-detail settlement after wheel zoom polls the surfaces without waiting");
 
             var cutsOnly = await Task.Run(() => GCodeParser.Parse("G21\nG1F600\n"
                 + BuildGpuFixture().SourceText.Replace("G0", "G1", StringComparison.Ordinal),

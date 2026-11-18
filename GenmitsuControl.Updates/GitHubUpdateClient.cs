@@ -70,7 +70,10 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
         { throw new UpdateException("GitHub returned invalid release information. Please try again later.", ex); }
     }
 
-    public async Task<PreparedUpdate> DownloadAsync(UpdateRelease release, CancellationToken cancellationToken = default)
+    public Task<PreparedUpdate> DownloadAsync(UpdateRelease release, CancellationToken cancellationToken = default) =>
+        DownloadAsync(release, null, cancellationToken);
+
+    public async Task<PreparedUpdate> DownloadAsync(UpdateRelease release, IProgress<int>? progress, CancellationToken cancellationToken)
     {
         ValidateRelease(release);
         var directory = Path.Combine(UpdateStaging.Root, Guid.NewGuid().ToString("N"));
@@ -90,6 +93,8 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
             {
                 var buffer = new byte[81920];
                 long total = 0;
+                int lastPercent = 0;
+                progress?.Report(0);
                 int count;
                 while ((count = await input.ReadAsync(buffer, timeout.Token)) != 0)
                 {
@@ -98,11 +103,18 @@ public sealed class GitHubUpdateClient(HttpClient httpClient)
                         throw new UpdateException("The download exceeded the expected size. No update was installed.");
                     digest.AppendData(buffer.AsSpan(0, count));
                     await output.WriteAsync(buffer.AsMemory(0, count), timeout.Token);
+                    int percent = (int)(100 * total / release.SizeBytes);
+                    if (percent > lastPercent && percent < 100)
+                    {
+                        lastPercent = percent;
+                        progress?.Report(percent);
+                    }
                 }
                 if (total != release.SizeBytes || !CryptographicOperations.FixedTimeEquals(digest.GetHashAndReset(), Convert.FromHexString(release.Sha256)))
                     throw new UpdateException("The update failed its SHA-256 integrity check. No update was installed. Please download it again.");
                 await output.FlushAsync(timeout.Token);
             }
+            progress?.Report(100);
             return new PreparedUpdate(release, filePath, directory);
         }
         catch (Exception ex)

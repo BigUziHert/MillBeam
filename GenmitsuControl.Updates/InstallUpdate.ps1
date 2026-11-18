@@ -28,18 +28,22 @@ function Start-Application {
     $start.CreateNoWindow = $plan.LaunchWindowStyle -eq 'Hidden'
     return [Diagnostics.Process]::Start($start)
 }
-function Verify-Publisher([string]$candidate) {
+function Verify-Application([string]$candidate) {
     $installed = Get-AuthenticodeSignature -LiteralPath $plan.TargetPath
-    $incoming = Get-AuthenticodeSignature -LiteralPath $candidate
-    if ($installed.Status -ne 'Valid' -or $incoming.Status -ne 'Valid' -or
-        $installed.SignerCertificate.GetKeyAlgorithm() -ne $incoming.SignerCertificate.GetKeyAlgorithm() -or
-        $installed.SignerCertificate.GetPublicKeyString() -ne $incoming.SignerCertificate.GetPublicKeyString()) {
-        throw 'Automatic updates require valid Windows signatures from the same publisher key on both executables. Install a trusted signed MillBeam build manually to establish or change its publisher key.'
+    # GitHub supplies the selected asset's SHA-256. An installation that already
+    # has an Authenticode signer also preserves its existing publisher identity.
+    if ($installed.Status -ne 'NotSigned') {
+        $incoming = Get-AuthenticodeSignature -LiteralPath $candidate
+        if ($installed.Status -ne 'Valid' -or $incoming.Status -ne 'Valid' -or
+            $installed.SignerCertificate.GetKeyAlgorithm() -ne $incoming.SignerCertificate.GetKeyAlgorithm() -or
+            $installed.SignerCertificate.GetPublicKeyString() -ne $incoming.SignerCertificate.GetPublicKeyString()) {
+            throw 'This signed installation requires valid Windows signatures from the same publisher on the replacement.'
+        }
     }
     $product = [Diagnostics.FileVersionInfo]::GetVersionInfo($candidate)
-    if ($product.ProductVersion -cne $plan.Version -or
+    if ([string]::IsNullOrWhiteSpace($product.ProductName) -or $product.ProductVersion -cne $plan.Version -or
         $product.ProductName -cne [Diagnostics.FileVersionInfo]::GetVersionInfo($plan.TargetPath).ProductName) {
-        throw 'The signed executable does not match the selected product and release version.'
+        throw 'The executable does not match the selected product and release version.'
     }
 }
 function Check-Cancel {
@@ -111,7 +115,7 @@ try {
     $replacementPath = Join-Path $targetDirectory ('.millbeam-update-' + $plan.Nonce + '.exe')
     [IO.File]::Copy($plan.DownloadPath, $replacementPath, $false)
     Verify-Bytes $replacementPath
-    Verify-Publisher $replacementPath
+    Verify-Application $replacementPath
     $backupPath = $plan.TargetPath + '.previous'
     if ([IO.File]::Exists($backupPath)) { Verify-OrdinaryFile $backupPath }
     [IO.File]::WriteAllText("$readyPath.tmp", $plan.Nonce)

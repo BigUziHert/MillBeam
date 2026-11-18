@@ -234,6 +234,13 @@ public sealed partial class ToolpathViewer
             return true;
         }
         var camera = CurrentCamera();
+        _gpuRenderer.ColorByZ = ColorByZ;
+        if (ColorByZ && _gpuRenderer.DepthColorFailure is { } message)
+        {
+            GpuFallbackReason = message;
+            InvalidateGpuRapidFrame();
+            return false;
+        }
         var dpi = GetViewerDeviceScale();
         double dpiX = dpi.DpiScaleX, dpiY = dpi.DpiScaleY;
         double error = _gpuRenderer.ProjectionError(camera, dpiX, dpiY);
@@ -254,7 +261,7 @@ public sealed partial class ToolpathViewer
             var watch = Stopwatch.StartNew();
 
             // A just-finishing WPF surface copy should not cost an entire camera
-            // frame during a drag. Permit a one-millisecond requested wait on cuts
+            // frame during a drag or a wheel zoom. Permit a one-millisecond requested wait on cuts
             // only; a still-busy surface yields normally. Idle and settlement stay
             // nonblocking, and the paired rapid layer never adds a second wait.
             bool briefCompositorWait = CanBrieflyWaitForGpuCompositor();
@@ -281,7 +288,7 @@ public sealed partial class ToolpathViewer
                     CompleteGpuPublication(camera, Math.Max(error, _gpuRapidProjectionError), watch.Elapsed.TotalMilliseconds, null);
                     return true;
                 }
-                catch (Exception rapidFailure) when (!IsDeviceError(rapidFailure))
+                catch (Exception rapidFailure) when (!IsDeviceError(rapidFailure) && (!ColorByZ || _gpuRenderer.DepthColorFailure is null))
                 {
                     // Paired rendering detached both surfaces if either draw failed.
                     // Disable only the optional layer, then prepare ordinary CPU rapids.
@@ -409,6 +416,16 @@ public sealed partial class ToolpathViewer
         }
         catch (Exception errorDetails)
         {
+            if (ColorByZ && _gpuRenderer.DepthColorFailure is { } depthError && !IsDeviceError(errorDetails))
+            {
+                // A driver may lack a usable depth/stencil format. Keep the cut
+                // and travel devices for the standard view and color this one in software.
+                GpuFallbackReason = depthError;
+                _gpuDisplaying = false;
+                InvalidateGpuRapidFrame();
+                CompleteGpuFrameWait();
+                return false;
+            }
             // Missing support, lost devices, or surface allocation failures retain the
             // existing software renderer and all its geometry/interaction semantics.
             GpuFallbackReason = errorDetails.Message;
@@ -429,7 +446,7 @@ public sealed partial class ToolpathViewer
         }
     }
 
-    private static bool IsDeviceError(Exception error) =>
+    internal static bool IsDeviceError(Exception error) =>
         (uint)error.HResult is 0x88760868 or 0x88760869 or 0x88760870 or 0x88760874 or 0x88760827;
 
     private DpiScale GetViewerDeviceScale() => GetViewerDeviceScale(out _);
@@ -460,7 +477,7 @@ public sealed partial class ToolpathViewer
     }
 
     private bool CanBrieflyWaitForGpuCompositor() =>
-        !UseLegacyInteractionScheduling && _interactiveRender && IsMouseCaptured;
+        !UseLegacyInteractionScheduling && _interactiveRender && (IsMouseCaptured || _wheelZoomInteractive);
 
     private void CompleteGpuPublication(ToolpathCamera camera, double error, double milliseconds, GpuRapidWork? rapidWork)
     {

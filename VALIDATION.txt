@@ -1387,3 +1387,73 @@ Measured results
   maximized application. Desktop frame stamps and application publications are
   different measurements. Details and per-phase samples are under
   ui-test-results/review-20261117/timing.
+
+November 17, 2026 — viewer, controller and GitHub update follow-up
+
+This entry supersedes the preceding review's signing requirement, constant-speed
+estimate, pivot and frame-timing results. The local backup on a second physical
+disk includes a restorable Git bundle, the Fusion references and test evidence.
+All 41 files in the nested source directory matched origin/dev before archival.
+
+- During repeated ten-second Butterfly orbits on the 240 Hz RTX 4090 display,
+  waking WPF for the first dirty camera in a burst changed 25× throughput from
+  117–119 to 224–225 distinct displayed frames/s. The 95th-percentile interval
+  fell from 25.2 to 8.3 ms. At fit the revised runs gave 215–219 frames/s.
+  Traces and individual measurements are in followup-20261117/closeup under
+  ui-test-results. This comparison uses a scripted pointer trajectory.
+- Optional Color by Z uses the height range of cuts, supports sloped lines and
+  tests camera depth at overlapping strokes. The GPU uses multisampling when
+  available and the software renderer supports the same colors and occlusion.
+  Pixel readbacks from above and below confirmed the correct crossing; switching
+  back to the original cyan cut view reused the same native device.
+- Eleven distinct top and isometric box-zoom cases reproduced the archived
+  Fusion magnifications within 0.00012×. A viewport between two offscreen bodies
+  now orbits the model centre. Fusion's general empty-space pivot, exact switch
+  threshold and behavior on other parts remain uncertain. The viewport help now
+  includes Home, arrow keys and middle double-click.
+- The updater follows the MC Server UI release workflow requested by the owner.
+  GitHub Actions tests the package, publishes a release and verifies the asset
+  digests. MillBeam pins the repository and asset location, then verifies the
+  size, GitHub SHA-256, product and version. It can download first and restart
+  later during the same session. A public Windows publisher certificate is
+  optional. For an unsigned install, trust in the release comes from GitHub and
+  the repository's publishing permissions. A signed install also checks the
+  publisher's key. An unsigned test application upgraded to a newer unsigned
+  version, launched and retained an exact backup of the previous executable.
+- With acceleration settings available, the job estimate uses GRBL axis rates,
+  acceleration, junction deviation and arc subdivision. An already imported
+  job retimes in the background when settings change and reuses its exact
+  geometry. Offline imports can still use a constant-speed estimate. With
+  homing disabled the job panel explicitly identifies the span-only travel check.
+- Independently of the application simulator, the stock GRBL 1.1h firmware
+  ran on an emulated ATmega328P. Its state progressed through Run, Hold:1 and
+  Hold:0 before a reset that preserved its reported position. The firmware also
+  acknowledged dwell and the sequenced Z/XY/Z Work return as expected. Across
+  seven fixtures, including a buffered 100-line laser path, firmware time was
+  0.0242 to 0.1618 seconds longer than MillBeam's estimate. The emulator needed
+  corrections to AVR interrupt admission and timer handling. The GRBL release
+  firmware image itself was unchanged. Actual MillBeam controller code passed
+  six checks on its virtual UART, including M30 completion with a fresh Idle.
+  This exposed a preflight bug: after movement GRBL can take 30 reports to
+  provide WCO. MillBeam now waits through that window. The integrated run
+  received the offset on report 26 and correctly accepted the next job.
+  The owner had no physical CNC available for testing loaded motion or clearance.
+- The maximized offline main window measured all four original files for 60
+  seconds each of orbit, pan and wheel input with rapid visibility enabled.
+  A separate set of four wheel phases verified the wheel-only compositor
+  change. Butterfly, Finishing, 3 Roses and the three-million-segment stress
+  file showed 213, 206, 195 and 217 distinct camera frames/s during wheel
+  zoom respectively. The previous path showed about 64. Elapsed timing and
+  desktop frame stamps came from real Windows presentation. The driver supplied
+  pointer commands within the process. None of the twelve final combinations
+  met the report's strict one-new-camera-per-refresh criterion at 240 Hz.
+  PresentMon returned no usable process rows in this series. The saved desktop
+  camera stamps supply the interval measurements. A manual-input observer
+  and reproduction steps are in ui-test-results/followup-20261117/main-window-cadence.
+- The packaged executable passed 750 performance and rendering checks with the
+  native GPU path required. A three-million-move program was retimed in the
+  background in 1.38 s using the same source geometry. The estimate included
+  acceleration and junction limits. The controller suite passed 79 test groups,
+  with 27 updater checks and eight release-publication checks passing as well.
+  Read-only checks against public GitHub Releases found the expected asset and
+  digest and confirmed this local preview would skip the older public build.

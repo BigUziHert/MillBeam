@@ -11,6 +11,7 @@ internal static class GCodeTests
         InchAndIncrementalCoordinates();
         ArcsAndHelices();
         DurationAndStartingPosition();
+        GrblMotionTiming();
         FeedTimedPreviewWithDwells();
         SingleToolCamFiles();
         InitialManualToolSetup();
@@ -101,6 +102,50 @@ internal static class GCodeTests
         Position(fresh.Segments[^1].End, 10, 10, 0);
     }
 
+    private static void GrblMotionTiming()
+    {
+        var rates = new AxisPosition(6000, 6000, 60);
+        var settings = new GrblMotionSettings(new(10, 10, 2), .01, .002, true);
+        GCodeProgram Timed(string commands) => GCodeParser.Parse("G21G90\n" + commands, "timing.nc",
+            new(0, 0, 0), rapidRates: rates, motionSettings: settings);
+
+        // 10 mm/s maximum feed and 10 mm/s² acceleration over 30 mm. Each ramp
+        // takes 1 s and covers 5 mm, with 2 s of cruising between the ramps.
+        var line = Timed("G1X30F600");
+        Near(line.EstimatedDuration.TotalSeconds, 4, .00001);
+        Position(line.GetPreviewPosition(TimeSpan.FromSeconds(.5)), 1.25, 0, 0);
+        Position(line.GetPreviewPosition(TimeSpan.FromSeconds(2)), 15, 0, 0);
+        Position(line.GetPreviewPosition(TimeSpan.FromSeconds(3.5)), 28.75, 0, 0);
+        Near(Timed("G0Z2").EstimatedDuration.TotalSeconds, 2.5, .00001);
+        Near(Timed("G1Z2F3000").EstimatedDuration.TotalSeconds, 2.5, .00001);
+        Near(Timed("G1X1F0.05").EstimatedDuration.TotalSeconds, 60 + 1d / 600, .00001);
+        Near(Timed("G91G1X30F600\nX-30").EstimatedDuration.TotalSeconds, 8, .00001);
+        Near(Timed("G91G1X30F600\nG4P2\nX30").EstimatedDuration.TotalSeconds, 10, .00001);
+        Near(Timed("G91G1X30F600\nG4P0\nX30").EstimatedDuration.TotalSeconds, 8, .00001);
+        Near(Timed("G4P0.021").EstimatedDuration.TotalSeconds, .05, .00001);
+        Near(Timed("G4P3276.75").EstimatedDuration.TotalSeconds, 3276.75, .00001);
+        var boundary = Timed("G91G1X30F600\nM8\nX30");
+        Near(boundary.EstimatedDuration.TotalSeconds, 8, .00001);
+        var corner = Timed("G1X30F600\nY30");
+        double cornerSpeed = Math.Sqrt(10 * Math.Sqrt(2) * .01 * Math.Sqrt(.5) / (1 - Math.Sqrt(.5)));
+        Near(corner.EstimatedDuration.TotalSeconds, 8 - (2 * cornerSpeed - cornerSpeed * cornerSpeed / 10) / 10, .00001);
+        var many = Timed("G91 M4 S1\nG1F60\n" + string.Join('\n', Enumerable.Repeat("X0.1S1", 1000)));
+        Near(many.EstimatedDuration.TotalSeconds, 100.1, .00001);
+        var dwell = Timed("G1X30F600\nG4P2\nX60");
+        Position(dwell.GetPreviewPosition(TimeSpan.FromSeconds(5)), 30, 0, 0);
+        var arc = Timed("G1X10F600\nG4P0\nG3X-10Y0I-10F600");
+        var linear = Timed("G1X10F600");
+        var midpoint = arc.GetPreviewPosition((arc.EstimatedDuration + linear.EstimatedDuration) / 2);
+        Check(Math.Abs(midpoint.X) < .02 && Math.Abs(midpoint.Y - 10) < .02,
+            "Controller arc chord timing must map continuously onto the preview.");
+        var offline = GCodeParser.Parse(line.SourceText, line.Name);
+        var retimed = GCodeParser.Retime(offline, rates, settings);
+        Near(retimed.EstimatedDuration.TotalSeconds, 4, .00001);
+        Check(ReferenceEquals(offline.Lines, retimed.Lines) && ReferenceEquals(offline.Segments, retimed.Segments)
+            && retimed.RequiresStartPosition && retimed.MotionSettings == settings,
+            "Refreshing controller timing must reuse the validated geometry and preserve the assumed start.");
+    }
+
     private static void RejectUnsupportedAndMalformedFiles()
     {
         string[] commands =
@@ -110,7 +155,7 @@ internal static class GCodeTests
             "T-1", "T256", "T1.5", "T1T1", "T1\nT2", "G0X1\nT1",
             "G1X1X2F100", "G90G91", "G0G1X1F100", "M3M5S100", "G20G21", "G1X1F0", "F-1", "S-1", "M3", "M4",
             "G1X1", "G1X1FNaN", "G1X1e3F100", "G1X1.2.3F100", "G1XF100", "(unclosed", "(nested(comment))", ")",
-            "G4", "G4P-1", "G4P86401", "G4P1G1X1F100", "P1", "G0I1", "G2X1Y1F100", "G2",
+            "G4", "G4P-1", "G4P3276.751", "G4P86401", "G4P1G1X1F100", "P1", "G0I1", "G2X1Y1F100", "G2",
             "G2X10Y10R1F100", "G2I0J0F100", "G2X10Y10I1J0F100", "G2X1Y1I1R2F100", "G2R1F100", "G0X1000001",
             "N-1G0X1", "N1.5G0X1", "G1X1 F100 Q1", "G80X1", "M99", "G0X1\nG49", "M30\nG0X1"
         ];

@@ -123,6 +123,25 @@ internal sealed partial class ToolpathRenderWorker
         }
 
         internal bool Matches(GCodeProgram program) => ReferenceEquals(_segments, program.Segments);
+
+        internal bool HasVisibleCut(Request request)
+        {
+            for (int tree = 0; tree < _nodes.Length; tree += 15)
+            {
+                request.Cancellation.ThrowIfCancellationRequested();
+                request.ProgramCancellation.ThrowIfCancellationRequested();
+                if (!Overlaps(_nodes[tree])) continue;
+                for (int leaf = tree + 7; leaf < tree + 15; leaf++)
+                {
+                    var bounds = _nodes[leaf];
+                    if (Overlaps(bounds) && ToolpathRenderWorker.HasVisibleCut(request, bounds.First, bounds.Count)) return true;
+                }
+            }
+            return false;
+
+            bool Overlaps(FocusBounds bounds) => bounds.Count > 0 && IntersectsViewport(AsSourceBlock(bounds),
+                request, 2 + ProjectionRoundoffGuard(bounds, request));
+        }
         internal long BoundsBytes => (long)(_legacy.Length + _nodes.Length) * 56;
 
         internal Focus Query(Request request, CancellationToken token)

@@ -4,13 +4,50 @@ namespace GenmitsuControl.Desktop;
 
 internal sealed partial class ToolpathRenderWorker
 {
-    internal sealed record Focus(Vector3D? Position, double Distance);
+    internal sealed record Focus(Vector3D? Position, double Distance, bool NoVisibleCuts = false);
 
     internal Task<Focus> FocusAsync(Request request)
     {
         var completion = new TaskCompletionSource<Focus>(TaskCreationOptions.RunContinuationsAsynchronously);
         Enqueue(new Work(request, FocusCompletion: completion));
         return completion.Task;
+    }
+
+    private Focus ResolveOrbitFocus(Request request)
+    {
+        var focus = ResolveFocus(request);
+        if (focus.Position.HasValue) return focus;
+        // Only a gesture needs to distinguish a gap in visible geometry from
+        // a completely empty view. Ordinary software frames do no extra scan.
+        var index = _focusIndex;
+        bool visible = index is not null && index.Matches(request.Program)
+            ? index.HasVisibleCut(request)
+            : HasVisibleCut(request, 0, request.Program.Segments.Count);
+        return focus with { NoVisibleCuts = !visible };
+    }
+
+    private static bool HasVisibleCut(Request request, int first, int count)
+    {
+        for (int i = first; i < first + count; i++)
+        {
+            if ((i & 63) == 0)
+            {
+                request.Cancellation.ThrowIfCancellationRequested();
+                request.ProgramCancellation.ThrowIfCancellationRequested();
+            }
+            var segment = request.Program.Segments[i];
+            if (segment.Rapid) continue;
+            var a = ProjectToRaster(Position(segment.Start), request, 1, 1);
+            var b = ProjectToRaster(Position(segment.End), request, 1, 1);
+            double begin = 0, end = 1;
+            // Include the stroke fringe and retain segments crossing the view
+            // even when neither endpoint is inside it.
+            if (PathRaster.Clip(a.X - b.X, a.X + 2, ref begin, ref end)
+                && PathRaster.Clip(b.X - a.X, request.Width + 2 - a.X, ref begin, ref end)
+                && PathRaster.Clip(a.Y - b.Y, a.Y + 2, ref begin, ref end)
+                && PathRaster.Clip(b.Y - a.Y, request.Height + 2 - a.Y, ref begin, ref end)) return true;
+        }
+        return false;
     }
 
     private Focus ResolveFocus(Request request)

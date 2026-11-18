@@ -10,31 +10,43 @@ internal readonly record struct GCodePreviewInterval(double EndSeconds, int Segm
 public sealed class GCodeProgram
 {
     private readonly GCodeStorage<GCodePreviewInterval> _previewIntervals;
+    private readonly GCodeStorage<MotionProfile>? _motionProfiles;
     private readonly AxisPosition _startPosition;
     private readonly AxisPosition _endPosition;
+    internal AxisPosition StartPosition => _startPosition;
     public string Name { get; }
     public string SourceText { get; }
     public IReadOnlyList<GCodeLine> Lines { get; }
     public IReadOnlyList<ToolpathSegment> Segments { get; }
     public AxisPosition Min { get; }
     public AxisPosition Max { get; }
-    /// <summary>Constant-speed estimate, including dwell. Acceleration is not modeled.</summary>
+    /// <summary>Estimated programmed motion and dwell at 100% overrides.</summary>
     public TimeSpan EstimatedDuration { get; }
     public AxisPosition? RapidRates { get; }
-    internal bool CanReuseAt(AxisPosition start, AxisPosition? rapidRates) =>
-        _startPosition == start && RapidRates == rapidRates;
+    public GrblMotionSettings? MotionSettings { get; }
+    internal bool CanReuseAt(AxisPosition start, AxisPosition? rapidRates, GrblMotionSettings? motionSettings = null) =>
+        _startPosition == start && RapidRates == rapidRates && MotionSettings == motionSettings;
     public bool UsesInches { get; }
     /// <summary>The optional single tool number declared by the file. GRBL tracks this value without changing tools.</summary>
     public int? ToolNumber { get; }
     /// <summary>An initial M6 was converted into manual tool setup before starting; it is never sent to GRBL.</summary>
     public bool RequiresInitialToolSetup { get; }
     /// <summary>The import preview has an assumed initial origin; reparse with the actual work position before running.</summary>
-    public bool RequiresStartPosition { get; }
+    public bool RequiresStartPosition { get; private set; }
+    internal GCodeProgram WithVerifiedStart()
+    {
+        if (!RequiresStartPosition) return this;
+        // Source, geometry and timing are immutable. The preview stays independently usable.
+        var verified = (GCodeProgram)MemberwiseClone();
+        verified.RequiresStartPosition = false;
+        return verified;
+    }
     public bool HasMotion => Segments.Count > 0;
 
     internal GCodeProgram(string name, string sourceText, GCodeStorage<GCodeLine> lines, GCodeStorage<ToolpathSegment> segments,
         AxisPosition min, AxisPosition max, double seconds, bool usesInches, bool requiresStartPosition,
-        int? toolNumber, bool requiresInitialToolSetup, GCodeStorage<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition, AxisPosition? rapidRates)
+        int? toolNumber, bool requiresInitialToolSetup, GCodeStorage<GCodePreviewInterval> previewIntervals, AxisPosition startPosition, AxisPosition endPosition, AxisPosition? rapidRates,
+        GrblMotionSettings? motionSettings, GCodeStorage<MotionProfile>? motionProfiles)
     {
         Name = name;
         SourceText = sourceText;
@@ -44,6 +56,8 @@ public sealed class GCodeProgram
         Max = max;
         EstimatedDuration = TimeSpan.FromSeconds(seconds);
         RapidRates = rapidRates;
+        MotionSettings = motionSettings;
+        _motionProfiles = motionProfiles;
         UsesInches = usesInches;
         RequiresStartPosition = requiresStartPosition;
         ToolNumber = toolNumber;
@@ -73,9 +87,17 @@ public sealed class GCodeProgram
         // A negative index is a dwell after ~index segments; no duplicate position objects are needed.
         if (interval.SegmentIndex < 0)
             return interval.SegmentIndex == -1 ? _startPosition : Segments[-interval.SegmentIndex - 2].End;
-        var segment = Segments[interval.SegmentIndex];
         double startSeconds = low == 0 ? 0 : _previewIntervals[low - 1].EndSeconds;
-        double progress = Math.Clamp((seconds - startSeconds) / (interval.EndSeconds - startSeconds), 0, 1);
+        int segmentIndex = interval.SegmentIndex;
+        double progress;
+        if (_motionProfiles is not null)
+        {
+            double segmentPosition = _motionProfiles[low].SegmentAt(Math.Max(0, seconds - startSeconds));
+            segmentIndex = Math.Min((int)segmentPosition, Segments.Count - 1);
+            progress = segmentPosition - segmentIndex;
+        }
+        else progress = Math.Clamp((seconds - startSeconds) / (interval.EndSeconds - startSeconds), 0, 1);
+        var segment = Segments[segmentIndex];
         return new AxisPosition(segment.Start.X + (segment.End.X - segment.Start.X) * progress,
             segment.Start.Y + (segment.End.Y - segment.Start.Y) * progress,
             segment.Start.Z + (segment.End.Z - segment.Start.Z) * progress);
@@ -94,6 +116,9 @@ public static class GCodeParser
     public const int MaximumSegments = 5_000_000;
     private const double MaximumCoordinate = 1_000_000;
     private const double RapidMillimetersPerMinute = 1000;
+    // Stock GRBL 1.1h nuts_bolts.c represents a dwell as a uint16 count of 50 ms ticks.
+    internal const double MaximumDwellSeconds = ushort.MaxValue / 20d;
+    internal static double FirmwareDwellSeconds(double seconds) => Math.Ceiling((float)seconds * 20f) / 20d;
     private const double TwoPi = 2 * Math.PI;
 
     public static AxisPosition? GetRapidRates(IReadOnlyDictionary<int, double> settings) =>
@@ -102,7 +127,21 @@ public static class GCodeParser
 
     private static bool ValidRate(double rate) => double.IsFinite(rate) && rate > 0;
 
-    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null, CancellationToken cancellationToken = default, AxisPosition? rapidRates = null)
+    public static GrblMotionSettings? GetMotionSettings(IReadOnlyDictionary<int, double> settings) =>
+        settings.TryGetValue(120, out var x) && settings.TryGetValue(121, out var y) && settings.TryGetValue(122, out var z)
+        && ValidRate(x) && ValidRate(y) && ValidRate(z) && settings.TryGetValue(11, out var junction)
+        && double.IsFinite(junction) && junction >= 0 && settings.TryGetValue(12, out var arc) && ValidRate(arc)
+        && settings.TryGetValue(32, out var laser) && laser is 0 or 1 ? new(new(x, y, z), junction, arc, laser == 1) : null;
+
+    public static GCodeProgram Parse(string text, string fileName, AxisPosition? startPosition = null, CancellationToken cancellationToken = default,
+        AxisPosition? rapidRates = null, GrblMotionSettings? motionSettings = null) =>
+        ParseCore(text, fileName, startPosition, cancellationToken, rapidRates, motionSettings, null);
+
+    public static GCodeProgram Retime(GCodeProgram program, AxisPosition? rates, GrblMotionSettings? settings, CancellationToken token = default) =>
+        ParseCore(program.SourceText, program.Name, program.RequiresStartPosition ? null : program.StartPosition, token, rates, settings, program);
+
+    private static GCodeProgram ParseCore(string text, string fileName, AxisPosition? startPosition, CancellationToken cancellationToken,
+        AxisPosition? rapidRates, GrblMotionSettings? motionSettings, GCodeProgram? geometry)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(fileName);
@@ -113,10 +152,15 @@ public static class GCodeParser
             throw new ArgumentOutOfRangeException(nameof(startPosition), "Starting coordinates must be finite and within ±1,000,000 mm.");
         if (rapidRates is not null && !(ValidRate(rapidRates.X) && ValidRate(rapidRates.Y) && ValidRate(rapidRates.Z)))
             throw new ArgumentOutOfRangeException(nameof(rapidRates), "Rapid rates must be finite and positive.");
+        if (motionSettings is { } limits && (!(ValidRate(limits.Acceleration.X) && ValidRate(limits.Acceleration.Y) && ValidRate(limits.Acceleration.Z))
+            || !double.IsFinite(limits.JunctionDeviation) || limits.JunctionDeviation < 0 || !ValidRate(limits.ArcTolerance)))
+            throw new ArgumentOutOfRangeException(nameof(motionSettings), "Invalid GRBL motion limits.");
 
-        var lines = new GCodeStorage<GCodeLine>();
-        var segments = new GCodeStorage<ToolpathSegment>();
+        var lines = (GCodeStorage<GCodeLine>?)geometry?.Lines ?? new GCodeStorage<GCodeLine>();
+        var segments = (GCodeStorage<ToolpathSegment>?)geometry?.Segments ?? new GCodeStorage<ToolpathSegment>();
+        int segmentCount = 0;
         var previewIntervals = new GCodeStorage<GCodePreviewInterval>();
+        var profiles = motionSettings is null ? null : new GCodeStorage<MotionProfile>();
         var position = startPosition ?? new AxisPosition(0, 0, 0);
         var initialPosition = position;
         double minX = double.PositiveInfinity, minY = minX, minZ = minX;
@@ -130,6 +174,10 @@ public static class GCodeParser
         bool knownX = startPosition is not null, knownY = knownX;
         double seconds = 0;
         int sourceLine = 0;
+        var planner = motionSettings is null ? null : new GrblTimePlanner(motionSettings, rapidRates,
+            (profile, duration) => AddTime((int)profile.PreviewStart, duration, profile));
+        int spindleMode = 5, coolantMode = 9;
+        double spindleSpeed = 0;
 
         void Include(AxisPosition p)
         {
@@ -137,7 +185,7 @@ public static class GCodeParser
             maxX = Math.Max(maxX, p.X); maxY = Math.Max(maxY, p.Y); maxZ = Math.Max(maxZ, p.Z);
         }
 
-        void AddTime(int segmentIndex, double duration)
+        void AddTime(int segmentIndex, double duration, MotionProfile profile = default)
         {
             if (duration <= 0) return;
             double endSeconds = seconds + duration;
@@ -145,18 +193,22 @@ public static class GCodeParser
             if (endSeconds <= seconds) return;
             seconds = endSeconds;
             previewIntervals.Append(new(seconds, segmentIndex));
+            profiles?.Append(profile);
+            if (!double.IsFinite(seconds) || seconds > TimeSpan.MaxValue.TotalSeconds - 1)
+                throw Error(sourceLine, "Estimated duration is too large.");
         }
 
         void AddSegment(AxisPosition end, bool rapid, double duration)
         {
-            if ((segments.Count & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
-            if (segments.Count >= MaximumSegments)
+            if ((segmentCount & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
+            if (segmentCount >= MaximumSegments)
                 throw Error(sourceLine, $"Toolpath exceeds the {MaximumSegments:N0} segment limit.");
             if (!ValidPosition(end)) throw Error(sourceLine, "Coordinates must stay within ±1,000,000 mm.");
-            if (segments.Count == 0) Include(position);
+            if (segmentCount == 0) Include(position);
             Include(end);
-            segments.Append(new(position, end, rapid, sourceLine));
-            AddTime(segments.Count - 1, duration);
+            if (geometry is null) segments.Append(new(position, end, rapid, sourceLine));
+            segmentCount++;
+            if (planner is null) AddTime(segmentCount - 1, duration);
             position = end;
         }
 
@@ -187,6 +239,8 @@ public static class GCodeParser
             canonical.Clear();
             bool dwell = false, endProgram = false, enableOutput = false, enableCoolant = false, initialToolChange = false;
             int? explicitMotion = null;
+            int? blockSpindle = null, blockCoolant = null;
+            int? previousMotion = motion;
 
             foreach (var word in words)
             {
@@ -207,7 +261,7 @@ public static class GCodeParser
                         case 94: group = "feed mode"; break;
                         case 54: group = "work coordinates"; break;
                         case 40: case 49: case 80:
-                            if (segments.Count > 0) throw Error(sourceLine, $"G{value:0} cancellation is supported only before the first move.");
+                            if (segmentCount > 0) throw Error(sourceLine, $"G{value:0} cancellation is supported only before the first move.");
                             group = value == 40 ? "cutter compensation" : value == 49 ? "tool offset" : "motion";
                             if (value == 80) explicitMotion = motion = 80;
                             break;
@@ -220,8 +274,8 @@ public static class GCodeParser
                     string group;
                     switch (value)
                     {
-                        case 3: case 4: case 5: group = "spindle"; enableOutput = value != 5; break;
-                        case 8: case 9: group = "coolant"; enableCoolant = value == 8; break;
+                        case 3: case 4: case 5: group = "spindle"; blockSpindle = (int)value; enableOutput = value != 5; break;
+                        case 8: case 9: group = "coolant"; blockCoolant = (int)value; enableCoolant = value == 8; break;
                         case 6: group = "tool change"; initialToolChange = true; break;
                         case 2: case 30: group = "program end"; endProgram = true; break;
                         default: throw Error(sourceLine, $"M{code.Slice(word.NumberStart, word.NumberLength).ToString()} is not supported by file jobs.");
@@ -246,7 +300,7 @@ public static class GCodeParser
                     throw Error(sourceLine, "T tool numbers must be integers between 0 and 255.");
                 if (selectedTool is not null && selectedTool != (int)tool)
                     throw Error(sourceLine, "Multiple tools are not supported. Export each tool as a separate file.");
-                if (selectedTool is null && segments.Count > 0)
+                if (selectedTool is null && segmentCount > 0)
                     throw Error(sourceLine, "Declare the tool before the first move. Mid-job tool selection is not supported.");
                 selectedTool = (int)tool;
             }
@@ -283,13 +337,22 @@ public static class GCodeParser
 
             bool hasAxes = values.ContainsKey('X') || values.ContainsKey('Y') || values.ContainsKey('Z');
             bool hasArc = values.ContainsKey('I') || values.ContainsKey('J') || values.ContainsKey('R');
+            bool changedSpeed = values.TryGetValue('S', out var newSpeed) && newSpeed != spindleSpeed;
+            bool laserSync = motionSettings?.LaserMode == true && !hasAxes && spindleMode == 3
+                && (previousMotion is 1 or 2 or 3) != (motion is 1 or 2 or 3);
+            if (dwell || blockSpindle.HasValue && blockSpindle != spindleMode || blockCoolant.HasValue && blockCoolant != coolantMode
+                || spindleMode != 5 && (laserSync || changedSpeed && (motionSettings?.LaserMode != true || !hasAxes)))
+                planner?.Flush();
+            if (values.ContainsKey('S')) spindleSpeed = newSpeed;
+            spindleMode = blockSpindle ?? spindleMode;
+            coolantMode = blockCoolant ?? coolantMode;
             motionStarted |= hasAxes || hasArc || explicitMotion is 0 or 1 or 2 or 3;
             if (dwell)
             {
                 if (hasAxes || hasArc || explicitMotion is not null) throw Error(sourceLine, "G4 dwell cannot share a block with motion.");
-                if (!values.TryGetValue('P', out var delay) || delay < 0 || delay > 86400)
-                    throw Error(sourceLine, "G4 requires P seconds between 0 and 86400.");
-                AddTime(~segments.Count, delay);
+                if (!values.TryGetValue('P', out var delay) || delay < 0 || delay > MaximumDwellSeconds)
+                    throw Error(sourceLine, "G4 requires P seconds between 0 and 3276.75. Split longer dwells across multiple G4 commands.");
+                AddTime(~segmentCount, planner is null ? delay : FirmwareDwellSeconds(delay));
             }
             else if (values.ContainsKey('P')) throw Error(sourceLine, "P is supported only with G4 dwell.");
 
@@ -314,6 +377,9 @@ public static class GCodeParser
                             Math.Max(Math.Abs(target.Y - position.Y) / rapidRates.Y, Math.Abs(target.Z - position.Z) / rapidRates.Z))
                         : Distance(position, target) / (motion == 0 ? RapidMillimetersPerMinute : feed!.Value);
                     AddSegment(target, motion == 0, minutes * 60);
+                    planner?.Add(segments[segmentCount - 1].Start, target, motion == 0
+                        ? rapidRates is null ? RapidMillimetersPerMinute : double.PositiveInfinity
+                        : feed!.Value, segmentCount - 1, segmentCount);
                 }
                 else
                 {
@@ -341,10 +407,11 @@ public static class GCodeParser
                     // At most 5 degrees per segment, tightened to a 0.1 mm chord error for larger radii.
                     var angleStep = Math.Min(Math.PI / 36, 2 * Math.Acos(Math.Clamp(1 - 0.1 / arc.Radius, -1, 1)));
                     var count = Math.Max(1, (int)Math.Ceiling(arc.Sweep / angleStep));
-                    if (count > MaximumSegments - segments.Count)
+                    if (count > MaximumSegments - segmentCount)
                         throw Error(sourceLine, $"Arc exceeds the {MaximumSegments:N0} toolpath segment limit.");
                     // Time uses true helical arc length, independent of preview tessellation chord length.
                     double segmentDuration = Math.Sqrt(Math.Pow(arc.Radius * arc.Sweep, 2) + Math.Pow(target.Z - arcStart.Z, 2)) / feed!.Value * 60 / count;
+                    int firstSegment = segmentCount;
                     for (int i = 1; i <= count; i++)
                     {
                         double progress = (double)i / count;
@@ -352,6 +419,30 @@ public static class GCodeParser
                         var end = i == count ? target : new AxisPosition(arc.CenterX + arc.Radius * Math.Cos(angle),
                             arc.CenterY + arc.Radius * Math.Sin(angle), arcStart.Z + (target.Z - arcStart.Z) * progress);
                         AddSegment(end, false, segmentDuration);
+                    }
+                    if (planner is not null)
+                    {
+                        // mc_arc uses the controller's $12 chord tolerance. Plan these chords and map
+                        // each one onto the preview independently of the display's tessellation.
+                        double tolerance = motionSettings!.ArcTolerance;
+                        double divisor = Math.Sqrt(tolerance * (2 * arc.Radius - tolerance));
+                        double chordCount = divisor > 0 ? Math.Max(1, Math.Floor(.5 * arc.Sweep * arc.Radius / divisor)) : 1;
+                        if (chordCount > ushort.MaxValue)
+                            throw Error(sourceLine, "Arc requires more chords than GRBL's 16-bit segment count. Split it into shorter arcs.");
+                        var previous = arcStart;
+                        double mappedStart = firstSegment;
+                        for (int i = 1; i <= (int)chordCount; ++i)
+                        {
+                            if ((i & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
+                            double fraction = i / chordCount;
+                            double angle = arc.StartAngle + (motion == 2 ? -1 : 1) * arc.Sweep * fraction;
+                            var next = i == (int)chordCount ? target : new AxisPosition(arc.CenterX + arc.Radius * Math.Cos(angle),
+                                arc.CenterY + arc.Radius * Math.Sin(angle), arcStart.Z + (target.Z - arcStart.Z) * fraction);
+                            double mappedEnd = firstSegment + fraction * count;
+                            planner.Add(previous, next, feed.Value, mappedStart, mappedEnd);
+                            previous = next;
+                            mappedStart = mappedEnd;
+                        }
                     }
                 }
                 if (absolute.Value)
@@ -366,15 +457,16 @@ public static class GCodeParser
                 throw Error(sourceLine, "Estimated duration is too large.");
             // Most CAM lines are already canonical. Retain a slice of the immutable source instead of
             // allocating a second string for every command; normalized lines retain their exact wire text.
-            lines.Append(Matches(canonical, raw) ? new GCodeLine(sourceLine, text, rawStart, rawLength) : new GCodeLine(sourceLine, canonical.ToString()));
+            if (geometry is null) lines.Append(Matches(canonical, raw) ? new GCodeLine(sourceLine, text, rawStart, rawLength) : new GCodeLine(sourceLine, canonical.ToString()));
             ended = endProgram;
         }
         cancellationToken.ThrowIfCancellationRequested();
+        planner?.Flush();
         if (lines.Count == 0) throw new FormatException("The file contains no executable G-code.");
         var minimum = double.IsPositiveInfinity(minX) ? position : new AxisPosition(minX, minY, minZ);
         var maximum = double.IsNegativeInfinity(maxX) ? position : new AxisPosition(maxX, maxY, maxZ);
         return new GCodeProgram(Path.GetFileName(fileName), text, lines, segments, minimum, maximum,
-            seconds, usedInches, requiresStart, selectedTool, requiresInitialToolSetup, previewIntervals, initialPosition, position, rapidRates);
+            seconds, usedInches, requiresStart, selectedTool, requiresInitialToolSetup, previewIntervals, initialPosition, position, rapidRates, motionSettings, profiles);
     }
 
     private static bool Matches(StringBuilder canonical, ReadOnlySpan<char> source)

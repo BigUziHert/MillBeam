@@ -15,7 +15,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private const int PlannerCapacity = 15;
     private readonly SortedDictionary<int, double> _settings = new()
     {
-        [0] = 10, [1] = 25, [10] = 1, [13] = 0, [20] = 0, [21] = 1,
+        [0] = 10, [1] = 25, [10] = 1, [11] = .01, [12] = .002, [13] = 0, [20] = 0, [21] = 1,
         [22] = 1, [23] = 3, [30] = 1000, [31] = 0, [32] = 0,
         [100] = 200, [101] = 200, [102] = 200,
         [110] = 6000, [111] = 6000, [112] = 2000,
@@ -286,8 +286,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         if (values.Any(w => w.Letter == 'G' && w.Value == 4))
         {
             var dwell = values.FirstOrDefault(w => w.Letter == 'P').Value;
-            if (dwell < 0 || dwell > 86400) { lines.Add("error:2"); return true; }
-            StartMotion((double[])_machine.Clone(), "Idle", acknowledgeAtEnd: true, TimeSpan.FromSeconds(dwell));
+            if (dwell < 0 || dwell > GCodeParser.MaximumDwellSeconds) { lines.Add("error:2"); return true; }
+            StartMotion((double[])_machine.Clone(), "Idle", acknowledgeAtEnd: true, TimeSpan.FromSeconds(GCodeParser.FirmwareDwellSeconds(dwell)));
             return true;
         }
         var axisWords = values.Where(w => w.Letter is 'X' or 'Y' or 'Z').ToArray();

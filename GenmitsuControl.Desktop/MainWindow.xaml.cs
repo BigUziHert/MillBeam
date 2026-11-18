@@ -594,6 +594,7 @@ public partial class MainWindow : Window
         _uiTimer.Stop();
         StopPreview();
         CancelJobImport();
+        _estimateCancellation?.Cancel();
         lock (_controllerLogGate)
         {
             _pendingControllerLogs.Clear();

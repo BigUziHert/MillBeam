@@ -26,8 +26,22 @@ internal sealed partial class ToolpathRenderWorker
         Check(warm == cold && warm.Position == frame.CenterFocus && warm.Distance == frame.CenterFocusDistance,
             "focus-only and raster-frame queries return identical unsimplified-source depth and distance");
         var blank = await worker.FocusAsync(request with { PanY = 100 });
-        Check(blank.Position is null && double.IsPositiveInfinity(blank.Distance),
+        Check(blank.Position is null && !blank.NoVisibleCuts && double.IsPositiveInfinity(blank.Distance),
             "focus-only queries preserve the 24-pixel empty-space fallback");
+
+        var separated = GCodeParser.Parse("G21G90\nG0X-150Y15\nG1X-140F100\nG0X140\nG1X150", "two-separated-cuts.nc");
+        var crossing = GCodeParser.Parse("G21G90\nG0X-150Y15\nG1X150F100", "crossing-cut.nc");
+        foreach (var fixture in new[] { separated, crossing })
+        {
+            var view = request with { Program = fixture };
+            var result = await worker.FocusAsync(view);
+            var builder = new FocusIndexBuilder(fixture, CancellationToken.None);
+            foreach (var segment in fixture.Segments) builder.AddSegment(segment);
+            var visible = builder.Complete().HasVisibleCut(view);
+            Check(result.Position is null && result.NoVisibleCuts == (fixture == separated) && visible == (fixture == crossing),
+                fixture == separated ? "offscreen cuts select the model pivot even with a rapid crossing their enclosing box"
+                    : "a cut crossing the viewport away from its centre keeps the current depth with both endpoints offscreen");
+        }
 
         // Force a stale spatial index that would reject the next program's centered cut.
         worker._sourceBlocks = BuildSourceBlocks(program.Segments, CancellationToken.None);
@@ -193,6 +207,21 @@ public sealed partial class ToolpathViewer
             Check(!viewer.OrbitFocusPending && !viewer.RenderPending && viewer.CameraDirection == beforeProgram
                 && viewer.OrbitCenter == new AxisPosition(60, 0, 10),
                 "program replacement rejects old depth and queued orbit motion");
+
+            viewer.SetProgram(GCodeParser.Parse("G21G90\nG0X-150Y15\nG1X-140F100\nG0X140\nG1X150", "separated-pivot-check.nc"));
+            viewer.SetView("TOP");
+            viewer.ZoomInteractive(12);
+            viewer.PanInteractive(80, -20);
+            await viewer.WaitForRenderAsync();
+            viewer.OrbitPointer(25, 15);
+            var duringSelection = viewer.CurrentCamera();
+            var modelCenter = new AxisPosition(0, 7.5, 0);
+            var projectedBefore = duringSelection.Project(modelCenter);
+            await viewer._focusTask;
+            Check(viewer.OrbitCenter == modelCenter && (viewer.CurrentCamera().Project(modelCenter) - projectedBefore).Length < 1e-9
+                && (viewer._orbitTrackballCenter - projectedBefore).Length < 1e-9,
+                "an empty viewport between separated cuts adopts their off-centre model pivot without shifting the in-flight image");
+            viewer.EndPointerOrbit();
 
             viewer.ZoomInteractive(3);
             viewer.OrbitPointer(40, 20);

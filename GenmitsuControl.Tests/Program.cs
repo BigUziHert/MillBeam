@@ -96,7 +96,12 @@ internal static class Program
             t.Commands.Clear();
             await c.MoveToWorkZeroAsync(600.5);
             var commands = t.Commands.ToArray();
-            const string move = "G21 G90 G54 G1 Z5 F600.5";
+            var move = commands.First(IsMotion);
+            var parts = move.Split(' ');
+            Sequence(parts, "G21", "G90", "G54", "G1", parts[4], "F600.5");
+            Check(parts[4].StartsWith('Z'), "Work must retract Z before moving XY.");
+            var clearance = double.Parse(parts[4][1..], System.Globalization.CultureInfo.InvariantCulture);
+            Check(clearance >= 5 && clearance <= 5 + 1 / t.Settings[102], "Inch WCO readback must select clearance within one step above the request.");
             Sequence(commands.Where(IsMotion), move, "G21 G90 G54 G1 X0 Y0 F600.5", "G21 G90 G54 G1 Z0 F600.5");
             Check(Array.IndexOf(commands, "M5") >= 0 && Array.IndexOf(commands, "M5") < Array.IndexOf(commands, move), "Work motion started before M5 acknowledgement.");
             Check(!commands.Any(IsAnyDatumWrite) && !commands.Any(IsSettingWrite), "Work return changed offsets or settings.");
@@ -158,6 +163,20 @@ internal static class Program
             Check(c.Snapshot.Message.Contains("incomplete", StringComparison.OrdinalIgnoreCase), "Work failure was hidden.");
             Check(t.Commands.Contains("$$") && t.Commands.Contains("$#"), "Work failure did not refresh actual state.");
             Position(c.Snapshot.MachinePosition, 50, 60, 10);
+        }));
+
+        await Run("Work clearance rounds upward and confirms each reachable motor-step endpoint", async () => await WithWorkController(async (c, t) =>
+        {
+            t.Commands.Clear();
+            await c.MoveToWorkZeroAsync(600, clearanceZ: 5.001);
+            Sequence(t.Commands.Where(IsMotion), "G21 G90 G54 G1 Z5.004 F600", "G21 G90 G54 G1 X0 Y0 F600", "G21 G90 G54 G1 Z0 F600");
+            Position(t.Machine, 12.005, 24, 3);
+            Check(c.Snapshot.IsIdle, "The controller did not finish its return.");
+        }, setup: t =>
+        {
+            t.Machine = new(13, 25, 3);
+            t.G54 = new(12.003, 24.002, 3.001);
+            t.RoundWorkMovesToSteps = true;
         }));
 
         await Run("Idle away from zero cannot report successful Work completion", async () => await WithWorkController(async (c, t) =>
@@ -246,7 +265,7 @@ internal static class Program
             Check(c.Snapshot.G54Offset?.X == 0.001, "Small nonzero readback must remain visible.");
         }, setup: t => t.G54 = new(0.001, 0, 0)));
 
-        await Run("Datum refresh waits for fresh WCO after prewrite Idle status", async () => await WithController(async (c, t) =>
+        await Run("Datum refresh waits for fresh WCO across the full busy-to-Idle reporting interval", async () => await WithController(async (c, t) =>
         {
             var unexpectedAfterAck = false;
             var datumApplied = false;
@@ -255,7 +274,7 @@ internal static class Program
             {
                 if (datumApplied && c.Snapshot.WorkPosition is { } work && !work.IsZero(1e-9)) unexpectedAfterAck = true;
             };
-            t.OmitWcoAfterDatumForQueries = 10;
+            t.OmitWcoAfterDatumForQueries = 29;
             t.BeforeCommand = command =>
             {
                 if (command.Contains("G10 L20")) datumCommandSent = true;

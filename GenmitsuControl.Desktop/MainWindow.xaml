@@ -303,12 +303,16 @@
          <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
         <Grid Margin="0,0,0,10" Height="34">
-         <CheckBox x:Name="ReverseZoom" Content="Reverse wheel zoom" HorizontalAlignment="Right" VerticalAlignment="Center"
-                   ToolTip="Roll the wheel forward to zoom in." />
+         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <CheckBox x:Name="CutDepthColor" Content="Color by Z" Margin="0,0,14,0"
+                    ToolTip="Show deeper cuts in violet and shallower cuts in teal. At crossings the cut closest to the viewer is visible." />
+          <CheckBox x:Name="ReverseZoom" Content="Reverse wheel zoom" ToolTip="Roll the wheel forward to zoom in." />
+         </StackPanel>
          <TextBlock HorizontalAlignment="Left" Text="3D Toolpath" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
         </Grid>
         <Border Grid.Row="1" Background="#F3F8FD" BorderBrush="#DCEAF7" BorderThickness="1" CornerRadius="10" ClipToBounds="True">
-         <local:ToolpathViewer x:Name="JobViewer" ReverseZoomDirection="{Binding IsChecked, ElementName=ReverseZoom}" AutomationProperties.Name="3D G-code toolpath preview" />
+         <local:ToolpathViewer x:Name="JobViewer" ReverseZoomDirection="{Binding IsChecked, ElementName=ReverseZoom}"
+                               ColorByZ="{Binding IsChecked, ElementName=CutDepthColor}" AutomationProperties.Name="3D G-code toolpath preview" />
         </Border>
         <Grid Grid.Row="2" Margin="0,10,0,0">
          <Grid.ColumnDefinitions>

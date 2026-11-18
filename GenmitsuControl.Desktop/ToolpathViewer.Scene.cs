@@ -107,7 +107,7 @@ public sealed partial class ToolpathViewer
         InvalidateGeometry();
     }
 
-    internal void ZoomInteractive(double factor, Point? anchor = null)
+    internal void ZoomInteractive(double factor, Point? anchor = null, bool wheel = false)
     {
         if (!double.IsFinite(factor) || factor <= 0) return;
         var cursor = anchor ?? new Point(ActualWidth / 2, ActualHeight / 2);
@@ -118,7 +118,7 @@ public sealed partial class ToolpathViewer
         double oldScale = _scale;
         bool holdingPivot = _pointerOrbitActive || _orbitFocusPending;
         if (!holdingPivot) RecenterOnViewport();
-        MarkInteractiveRender();
+        MarkInteractiveRender(wheel);
         _zoom = zoom;
         UpdateScale();
         var viewportCenter = new Point(ActualWidth / 2, ActualHeight / 2);
@@ -171,8 +171,7 @@ public sealed partial class ToolpathViewer
         UpdateScale();
         if (_program is not { HasMotion: true } program) return;
         var camera = CurrentCamera();
-        var midpoint = new AxisPosition((program.Min.X + program.Max.X) / 2,
-            (program.Min.Y + program.Max.Y) / 2, (program.Min.Z + program.Max.Z) / 2);
+        var midpoint = ModelMidpoint(program);
         var projected = camera.Project(midpoint);
         var span = new Vector3D(program.Max.X - program.Min.X, program.Max.Y - program.Min.Y, program.Max.Z - program.Min.Z);
         double Extent(Vector3D axis) => _scale * (Math.Abs(axis.X) * span.X + Math.Abs(axis.Y) * span.Y + Math.Abs(axis.Z) * span.Z);
@@ -184,13 +183,21 @@ public sealed partial class ToolpathViewer
             (bounds.Left >= -.18 * width && bounds.Right <= ActualWidth + .18 * width
             && bounds.Top >= -.18 * height && bounds.Bottom <= ActualHeight + .18 * height))
         {
-            _center = midpoint;
-            _pan = projected - viewportCenter;
-            if (!_cubeDragging) _orbitTrackballCenter = projected;
+            UseModelOrbitCenter(midpoint, projected);
             return;
         }
         if (!TryResolveOrbitFocus()) RequestOrbitFocus();
     }
+
+    private void UseModelOrbitCenter(AxisPosition midpoint, Point projected)
+    {
+        _center = midpoint;
+        _pan = projected - new Point(ActualWidth / 2, ActualHeight / 2);
+        if (!_cubeDragging) _orbitTrackballCenter = projected;
+    }
+
+    private static AxisPosition ModelMidpoint(GCodeProgram program) => new((program.Min.X + program.Max.X) / 2,
+        (program.Min.Y + program.Max.Y) / 2, (program.Min.Z + program.Max.Z) / 2);
 
     internal void EndPointerOrbit()
     {
@@ -213,7 +220,9 @@ public sealed partial class ToolpathViewer
         if (_pathCamera is not { } published || _pathFrame is not { } frame) return false;
         UpdateScale();
         var current = CurrentCamera();
-        if (!SameProjection(current, published)) return false;
+        // A frame stores the nearest cut only. If there was no centre hit,
+        // the gesture worker also checks whether any cuts are on screen.
+        if (!SameProjection(current, published) || !frame.CenterFocus.HasValue) return false;
         ApplyOrbitFocus(frame.CenterFocus, current);
         return true;
     }
@@ -293,7 +302,13 @@ public sealed partial class ToolpathViewer
                 LastOrbitFocusDispatchQueueMilliseconds = Stopwatch.GetElapsedTime(focusCompleted, focusDispatched).TotalMilliseconds;
                 LastOrbitFocusTotalMilliseconds = Stopwatch.GetElapsedTime(focusStarted, focusDispatched).TotalMilliseconds;
                 CompletedOrbitFocusQueries++;
-                ApplyOrbitFocus(focus.Position, camera);
+                if (focus.NoVisibleCuts)
+                {
+                    var midpoint = ModelMidpoint(request.Program);
+                    // Preserve the live image if rotation began while picking.
+                    UseModelOrbitCenter(midpoint, CurrentCamera().Project(midpoint));
+                }
+                else ApplyOrbitFocus(focus.Position, camera);
                 _orbitFocusPending = false;
                 _orbitFocusCancellation = null;
                 cancellation.Dispose();

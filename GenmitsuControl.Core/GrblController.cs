@@ -11,6 +11,9 @@ namespace GenmitsuControl.Core;
 /// </summary>
 public sealed partial class GrblController : IAsyncDisposable
 {
+    // Stock GRBL reloads its WCO countdown to 29 when busy. Returning to Idle
+    // does not shorten that counter, so WCO may appear only on the 30th report.
+    private const int WcoRefreshReportCount = 30;
     private readonly IGrblTransport _transport;
     private readonly TimeSpan _commandTimeout;
     private readonly TimeSpan _startupDelay;
@@ -282,25 +285,38 @@ public sealed partial class GrblController : IAsyncDisposable
                 tolerance = PositionToleranceLocked();
                 bool traverse = Math.Abs(start.X) > tolerance || Math.Abs(start.Y) > tolerance;
                 traverseZ = traverse ? Math.Max(start.Z, clearanceZ) : start.Z;
+                if (traverseZ > start.Z && StepResolutionLocked('Z') is > 0 and var zStep)
+                {
+                    // GRBL rounds absolute machine targets to the nearest step. Select the
+                    // first reachable Z at or above the operator's requested clearance.
+                    double machineSteps = (traverseZ + _wco.Z) / zStep;
+                    double stepIndex = Math.Ceiling(machineSteps - 1e-9);
+                    traverseZ = Math.Max(traverseZ, stepIndex * zStep - _wco.Z);
+                }
                 CheckTravelLocked(new(Math.Min(start.X, 0), Math.Min(start.Y, 0), Math.Min(start.Z, 0)),
                     new(Math.Max(start.X, 0), Math.Max(start.Y, 0), Math.Max(traverseZ, 0)));
             }
-            async Task Move(string axes, double speed, AxisPosition target)
+            async Task<AxisPosition> Move(string axes, string movingAxes, double speed, AxisPosition target)
             {
                 await MutateAsync(string.Create(Invariant, $"G21 G90 G54 G1 {axes} F{speed:0.###}"), token).ConfigureAwait(false);
-                await WaitForWorkPositionAsync(target, token).ConfigureAwait(false);
+                return await WaitForWorkPositionAsync(target, movingAxes, token).ConfigureAwait(false);
             }
-            if (traverseZ > start.Z + tolerance)
-                await Move(string.Create(Invariant, $"Z{traverseZ:0.###}"), verticalFeed, start with { Z = traverseZ }).ConfigureAwait(false);
+            var verified = start;
+            if (traverseZ > start.Z + 1e-9)
+                verified = await Move(string.Create(Invariant, $"Z{traverseZ:0.#####}"), "Z", verticalFeed, start with { Z = traverseZ }).ConfigureAwait(false);
             if (Math.Abs(start.X) > tolerance || Math.Abs(start.Y) > tolerance)
-                await Move("X0 Y0", feed, new(0, 0, traverseZ)).ConfigureAwait(false);
-            if (Math.Abs(traverseZ) > tolerance)
-                await Move("Z0", verticalFeed, new(0, 0, 0)).ConfigureAwait(false);
+            {
+                if (verified.Z < clearanceZ - tolerance)
+                    throw new InvalidOperationException("The controller stopped below the selected clearance. XY return was cancelled.");
+                verified = await Move("X0 Y0", "XY", feed, new(0, 0, verified.Z)).ConfigureAwait(false);
+            }
+            if (Math.Abs(verified.Z) > tolerance)
+                await Move("Z0", "Z", verticalFeed, verified with { Z = 0 }).ConfigureAwait(false);
             SetMessage("At G54 work zero; controller is Idle. Work datum was not changed.");
         }, ct);
     }
 
-    private async Task WaitForWorkPositionAsync(AxisPosition target, CancellationToken ct)
+    private async Task<AxisPosition> WaitForWorkPositionAsync(AxisPosition target, string movingAxes, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow.AddMinutes(30);
         int idleAwayReports = 0, idleWithoutCoordinates = 0;
@@ -315,13 +331,14 @@ public sealed partial class GrblController : IAsyncDisposable
                 {
                     if (_wco is null || _machine is null || _work is null)
                     {
-                        if (++idleWithoutCoordinates >= 12)
+                        if (++idleWithoutCoordinates >= WcoRefreshReportCount)
                             throw new InvalidOperationException("Work return is Idle, but fresh coordinates and WCO were not received to verify work zero.");
                     }
                     else
                     {
-                        double tolerance = _settings.GetValueOrDefault(13) == 1 ? 0.003 : 0.001;
-                        if (SamePosition(_work, target, tolerance)) return;
+                        double tolerance = PositionToleranceLocked();
+                        if ("XYZ".All(axis => Math.Abs(AxisValue(_work, axis) - AxisValue(target, axis)) <=
+                            tolerance + (movingAxes.Contains(axis) ? .5 * StepResolutionLocked(axis) : 0))) return _work;
                         if (++idleAwayReports >= 3)
                             throw new InvalidOperationException("Work return stopped short of its requested position. Remaining moves were cancelled.");
                     }
@@ -666,7 +683,7 @@ public sealed partial class GrblController : IAsyncDisposable
         // GRBL sends WCO intermittently (up to 30 reports while moving).
         // Coordinates remain blank until the controller provides an actual WCO;
         // G54 alone is insufficient because G92 and tool length may also apply.
-        for (int i = 0; i < 12; i++)
+        for (int i = 0; i < WcoRefreshReportCount; i++)
         {
             await RequestStatusAsync(ct).ConfigureAwait(false);
             lock (_sync) if (_machine is not null && _work is not null) return;

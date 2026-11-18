@@ -442,6 +442,21 @@ public partial class MainWindow
             "the connected device is the simulator");
         Assert(WorkZeroCheck.IsEnabled && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled,
             "a connected file still requires work-zero and tool confirmation");
+        await WaitUntil(() => _program?.MotionSettings is not null, "an offline file acquires the connected controller's timing limits");
+        var geometryBeforeSettingsChange = _program!.Segments;
+        await _controller!.SendConsoleAsync("$22=0");
+        RenderState();
+        Assert(JobMessageText.Text.Contains("Only path size is checked", StringComparison.Ordinal)
+            && JobMessageText.Text.Contains("remaining travel", StringComparison.Ordinal),
+            "unhomed preflight describes its span-only check before the operator confirms setup");
+        await _controller.SendConsoleAsync("$22=1");
+        await _controller.SendConsoleAsync("$11=0.025");
+        RenderState();
+        await WaitUntil(() => _program?.MotionSettings?.JunctionDeviation == .025,
+            "changing a controller setting refreshes the loaded preview estimate");
+        Assert(!JobMessageText.Text.Contains("Only path size", StringComparison.Ordinal)
+            && ReferenceEquals(geometryBeforeSettingsChange, _program!.Segments),
+            "re-enabling homing clears the warning and retiming preserves the loaded geometry");
         WorkZeroCheck.IsChecked = true;
         Assert(StartJobButton.IsEnabled, "setup confirmation enables Start Job");
         _activeSimulator!.MotionDuration = TimeSpan.FromMilliseconds(700);
@@ -532,6 +547,9 @@ public partial class MainWindow
         await Import(shortProgram, "completion-check.nc");
         Assert(_program is { RequiresInitialToolSetup: true } && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled,
             "reloading the valid startup M6 file requires fresh setup confirmation");
+        await _controller!.SetWorkDatumAsync();
+        RenderState();
+        var geometryAtConfirmedOrigin = _program!.Segments;
         WorkZeroCheck.IsChecked = true;
         Click(StartJobButton);
         await WaitUntil(() => !_uiBusy && _controller!.Job.State == GCodeJobState.Completed,
@@ -548,6 +566,8 @@ public partial class MainWindow
         Assert(WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled && !PauseJobButton.IsEnabled
             && !StopJobButton.IsEnabled && ImportJobButton.IsEnabled && PreviewSlider.IsEnabled,
             "completion restores import and preview but requires renewed setup confirmation");
+        Assert(_controller.JobProgram is { RequiresStartPosition: false } ran && ReferenceEquals(geometryAtConfirmedOrigin, ran.Segments)
+            && ran.MotionSettings == _program?.MotionSettings, "Start at a matching confirmed origin reuses the loaded geometry and timing");
         AssertLayout("completed workspace");
         await CaptureReady("MillBeam-job-complete.png");
 

@@ -54,6 +54,21 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
     internal ToolpathGpuRapid[] Rapids { get; }
     internal ToolpathRenderWorker.FocusIndex FocusIndex { get; }
     internal bool HasFrame { get; private set; }
+    private bool _colorByZ;
+    internal string? DepthColorFailure { get; private set; }
+    internal bool ColorByZ
+    {
+        get => _colorByZ;
+        set
+        {
+            if (_colorByZ == value) return;
+            _colorByZ = value;
+            _projectedCamera = null;
+        }
+    }
+    private float[]? _groupDepth;
+    private readonly float[] _depthAxes = new float[4];
+    private double _minCutZ, _heightScale;
     internal double GpuMilliseconds
     {
         get { _owner.VerifyAccess(); return MillBeamGpu_GetLastGpuMilliseconds(_handle); }
@@ -250,7 +265,8 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
     {
         _projectedCamera = camera;
         _selectedLevel = 0;
-        for (int i = 1; i < _levels.Length; i++)
+        // A subpixel Z ripple may still span the entire visible color ramp.
+        for (int i = 1; !ColorByZ && i < _levels.Length; i++)
         {
             if (_levels[i].Tolerance * camera.Scale <= .025) { _selectedLevel = i; break; }
         }
@@ -331,9 +347,67 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
         }
         ProjectionError(camera, dpiX, dpiY);
         var level = _levels[_selectedLevel];
+        if (ColorByZ && level.Count > 0)
+        {
+            RenderDepth(camera, level, pixelScale, width, height);
+            return;
+        }
         Check(MillBeamGpu_RenderCuts(_handle, _right, _up, pixelScale, _groupProjection, width / camera.Width,
             height / camera.Height, level.First, level.Count, CutsPerGroup));
     }
+
+    private void RenderDepth(ToolpathCamera camera, CutLevel level, float pixelScale, int width, int height)
+    {
+        if (_groupDepth is null)
+        {
+            var groups = _levels[0].Groups;
+            _minCutZ = groups.Min(group => group.Center.Z - group.HalfSpan.Z);
+            var maxZ = groups.Max(group => group.Center.Z + group.HalfSpan.Z);
+            _heightScale = maxZ > _minCutZ ? 1 / (maxZ - _minCutZ) : 0;
+            _groupDepth = new float[2 * groups.Length];
+        }
+        // Use the visible groups' extent along the camera axis. A shallow Z
+        // separation remains resolvable when cuts are far apart in XY.
+        Vector3D forward = Vector3D.CrossProduct(camera.Right, camera.Up);
+        double near = double.NegativeInfinity, far = double.PositiveInfinity;
+        for (int i = 0; i < level.Groups.Length; i++)
+        {
+            if (_groupProjection[3 * i + 2] < 0) continue;
+            var group = level.Groups[i];
+            double center = Vector3D.DotProduct(group.Center - Origin, forward);
+            double span = Math.Abs(forward.X) * group.HalfSpan.X + Math.Abs(forward.Y) * group.HalfSpan.Y
+                + Math.Abs(forward.Z) * group.HalfSpan.Z;
+            far = Math.Min(far, center - span);
+            near = Math.Max(near, center + span);
+        }
+        double depthScale = near > far ? .98 / (near - far) : 0;
+        double middle = depthScale > 0 ? far + (near - far) / 2 : 0;
+        Vector3D direction = forward * depthScale;
+        _depthAxes[0] = (float)direction.X;
+        _depthAxes[1] = (float)direction.Y;
+        _depthAxes[2] = (float)direction.Z;
+        _depthAxes[3] = (float)_heightScale;
+        for (int i = 0; i < level.Groups.Length; i++)
+        {
+            var center = level.Groups[i].Center;
+            _groupDepth[2 * i] = (float)(.5 + (Vector3D.DotProduct(center - Origin, forward) - middle) * depthScale);
+            _groupDepth[2 * i + 1] = _heightScale == 0 ? 1 : (float)((center.Z - _minCutZ) * _heightScale);
+        }
+        try
+        {
+            Check(MillBeamGpu_RenderDepthCuts(_handle, _right, _up, pixelScale, _groupProjection, width / camera.Width,
+                height / camera.Height, level.First, level.Count, CutsPerGroup, _depthAxes, _groupDepth));
+        }
+        catch (COMException error) when (!ToolpathViewer.IsDeviceError(error))
+        {
+            DepthColorFailure = error.Message;
+            throw;
+        }
+    }
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int MillBeamGpu_RenderDepthCuts(GpuHandle handle, float[] right, float[] up, float pixelScale,
+        float[] offsets, double sx, double sy, int first, int count, int groupSize, float[] axes, float[] depth);
 
     private float SetProjection(ToolpathCamera camera, int width, int height)
     {

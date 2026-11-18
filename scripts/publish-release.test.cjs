@@ -6,13 +6,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const publish = require('./publish-release.cjs');
 
-const version = '1.5.0-dev.42.1';
+const devVersion = '1.5.0-dev.42.1';
 const sha = 'a'.repeat(40);
 const checksum = data => `sha256:${crypto.createHash('sha256').update(data).digest('hex')}`;
 
 // No network or GitHub credentials: the Octokit surface below records writes
 // in memory and the release files live only inside this test's private folder.
 async function fixture(options, action) {
+  const version = options.version ?? devVersion;
+  const ref = options.ref ?? 'refs/heads/dev';
   const originalDirectory = process.cwd();
   const originalVersion = process.env.MILLBEAM_VERSION;
   const temporaryRoot = fs.realpathSync(os.tmpdir());
@@ -23,7 +25,7 @@ async function fixture(options, action) {
   for (const [name, data] of files) fs.writeFileSync(path.join(dist, name), data);
   const sums = files.map(([name, data]) => `${checksum(data).slice(7)}  ${name}`).join('\n') + '\n';
   fs.writeFileSync(path.join(dist, 'SHA256SUMS.txt'), options.badChecksum ? sums.replace(/^[0-9a-f]{64}/, '0'.repeat(64)) : sums);
-  fs.writeFileSync(path.join(dist, 'release-manifest.json'), JSON.stringify({ version, commit: sha, sourceRef: 'refs/heads/dev' }));
+  fs.writeFileSync(path.join(dist, 'release-manifest.json'), JSON.stringify({ version, commit: sha, sourceRef: ref }));
   const state = { created: [], uploaded: [], published: [], assets: [], messages: [], headChecks: 0 };
   const github = { rest: { git: {}, repos: {} }, paginate: async (method, args) => (await method(args)).data };
   github.rest.git.getRef = async () => {
@@ -49,7 +51,7 @@ async function fixture(options, action) {
     state.published.push(args);
     return { data: args };
   };
-  const context = { repo: { owner: 'BigUziHert', repo: 'MillBeam' }, eventName: options.pullRequest ? 'pull_request' : 'push', ref: 'refs/heads/dev', sha };
+  const context = { repo: { owner: 'BigUziHert', repo: 'MillBeam' }, eventName: options.pullRequest ? 'pull_request' : 'push', ref, sha };
   const core = { info: message => state.messages.push(message) };
   try {
     process.env.MILLBEAM_VERSION = version;
@@ -72,10 +74,20 @@ test('complete verified uploads become a published prerelease', async () => {
     await run();
     assert.equal(state.created.length, 1);
     assert.equal(state.created[0].draft, true);
-    assert.equal(state.created[0].tag_name, `v${version}`);
+    assert.equal(state.created[0].tag_name, `v${devVersion}`);
     assert.deepEqual(state.uploaded, ['MillBeam.exe', 'MillBeam-Windows-x64.zip', 'SHA256SUMS.txt']);
     assert.deepEqual(state.published.map(value => [value.draft, value.prerelease, value.make_latest]), [[false, true, 'false']]);
     assert.equal(state.headChecks, 2);
+  });
+});
+
+test('matching stable tag publishes the tested assets as the latest stable release', async () => {
+  await fixture({ version: '1.6.0', ref: 'refs/tags/v1.6.0' }, async ({ run, state }) => {
+    await run();
+    assert.equal(state.created[0].tag_name, 'v1.6.0');
+    assert.equal(state.created[0].draft, true);
+    assert.deepEqual(state.uploaded, ['MillBeam.exe', 'MillBeam-Windows-x64.zip', 'SHA256SUMS.txt']);
+    assert.deepEqual(state.published.map(value => [value.draft, value.prerelease, value.make_latest]), [[false, false, 'true']]);
   });
 });
 

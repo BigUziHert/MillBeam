@@ -14,7 +14,7 @@ namespace GenmitsuControl.Desktop;
 /// </summary>
 public sealed partial class ToolpathViewer : FrameworkElement
 {
-    private const string ViewportHelp = "Left or middle drag to orbit · Right or Shift + middle drag to pan · Wheel to zoom at cursor · Ctrl + Shift + middle drag to zoom to a box · Shift + Alt + left/middle/right drag to rotate about a screen axis · F or F6 to fit";
+    private const string ViewportHelp = "Left or middle drag to orbit · Right or Shift + middle drag to pan · Wheel to zoom at cursor · Ctrl + Shift + middle drag to zoom to a box · Shift + Alt + left/middle/right drag to rotate about a screen axis · F, F6, or middle double-click to fit · Home for fitted isometric view · Arrow keys to orbit 15°";
     private static readonly Brush BackgroundBrush = Brush("#F3F9FF");
     private static readonly Brush InkBrush = Brush("#193853");
     private static readonly Brush MutedBrush = Brush("#6C859A");
@@ -50,6 +50,20 @@ public sealed partial class ToolpathViewer : FrameworkElement
     }
 
     private GCodeProgram? _program;
+    private GCodeProgram? _previewTimeline;
+    public static readonly DependencyProperty ColorByZProperty = DependencyProperty.Register(
+        nameof(ColorByZ), typeof(bool), typeof(ToolpathViewer),
+        new PropertyMetadata(false, (sender, _) =>
+        {
+            var viewer = (ToolpathViewer)sender;
+            viewer._viewRenderCancellation?.Cancel();
+            viewer.InvalidateGeometry();
+        }));
+    public bool ColorByZ
+    {
+        get => (bool)GetValue(ColorByZProperty);
+        set => SetValue(ColorByZProperty, value);
+    }
     private AxisPosition _center = new(0, 0, 0);
     private AxisPosition? _toolPosition;
     private AxisPosition? _previewPosition;
@@ -80,6 +94,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
     private Task _renderTask = Task.CompletedTask;
     private readonly DispatcherTimer _detailTimer;
     private bool _interactiveRender;
+    private bool _wheelZoomInteractive;
     private bool _renderSuspended;
     private bool _renderAwaiting;
     private bool _renderRequestInteractive;
@@ -154,6 +169,9 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     public void SetProgram(GCodeProgram? program)
     {
+        _previewTimeline = program;
+        if (program is not null && !ReferenceEquals(program, _program) && ReferenceEquals(program.Segments, _program?.Segments))
+            return;
         _programRenderCancellation.Cancel();
         _programRenderCancellation.Dispose();
         _programRenderCancellation = new CancellationTokenSource();
@@ -187,8 +205,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
     {
         ResetPointerOrbit();
         _center = _program is { HasMotion: true } program
-            ? new AxisPosition((program.Min.X + program.Max.X) / 2, (program.Min.Y + program.Max.Y) / 2,
-                (program.Min.Z + program.Max.Z) / 2)
+            ? ModelMidpoint(program)
             : new AxisPosition(0, 0, 0);
         _zoom = 1;
         _pan = default;
@@ -207,7 +224,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         }
 
         fraction = double.IsFinite(fraction) ? Math.Clamp(fraction, 0, 1) : 0;
-        _previewPosition = _program.GetPreviewPosition(TimeSpan.FromSeconds(_program.EstimatedDuration.TotalSeconds * fraction));
+        _previewPosition = _previewTimeline!.GetPreviewPosition(TimeSpan.FromSeconds(_previewTimeline.EstimatedDuration.TotalSeconds * fraction));
         InvalidateVisual();
     }
 
@@ -360,7 +377,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         var dpi = GetViewerDeviceScale();
         var request = new ToolpathRenderWorker.Request(program, new Vector3D(_center.X, _center.Y, _center.Z),
             _cameraRight, _cameraUp, _scale, _pan.X, _pan.Y, ActualWidth, ActualHeight, _interactiveRender,
-            _programRenderCancellation.Token, _viewRenderCancellation.Token, dpi.DpiScaleX, dpi.DpiScaleY);
+            _programRenderCancellation.Token, _viewRenderCancellation.Token, dpi.DpiScaleX, dpi.DpiScaleY, ColorByZ);
         _renderError = null;
         _renderAwaiting = true;
         _renderRequestInteractive = request.Interactive;
@@ -637,7 +654,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         // Scale is the inverse of extent. Keep sub-notch deltas proportional and
         // ignore an event that would make the extent zero or negative.
         double extentFactor = 1 + (ReverseZoomDirection ? -1d : 1d) * delta / 1200d;
-        if (extentFactor > 0) ZoomInteractive(1 / extentFactor, anchor);
+        if (extentFactor > 0) ZoomInteractive(1 / extentFactor, anchor, wheel: true);
     }
 
     private void InvalidateGeometry()
@@ -645,22 +662,21 @@ public sealed partial class ToolpathViewer : FrameworkElement
         if (!_interactiveRender || !_renderAwaiting || !_renderRequestInteractive)
             _viewRenderCancellation?.Cancel();
         DesiredViewVersion++;
+        // Wake WPF on the first camera change after publication. Waiting only for
+        // its next Rendering callback can leave a dirty camera idle for several
+        // refreshes. Later input packets share that wake and the latest camera.
+        if (_geometryDirty && _gpuFrameScheduled && _gpuDisplaying && _interactiveRender) return;
         _geometryDirty = true;
-        if (_gpuFrameScheduled && _gpuDisplaying && _interactiveRender)
-        {
-            // The active composition callback will draw the latest camera and invalidate
-            // the visual once, after the new surfaces are ready.
-            return;
-        }
         GeometryVisualInvalidationCount++;
         InvalidateVisual();
     }
 
-    private void MarkInteractiveRender()
+    private void MarkInteractiveRender(bool wheel = false)
     {
         if (!_interactiveRender && _gpuRapidWork is { } work && !work.Cancellation.IsCancellationRequested)
             InvalidateGpuRapidFrame();
         _interactiveRender = true;
+        _wheelZoomInteractive = wheel;
         _detailTimer.Interval = TimeSpan.FromMilliseconds(IsMouseCaptured ? 160 : 350);
         DetailTimerRestartCount++;
         _detailTimer.Stop();

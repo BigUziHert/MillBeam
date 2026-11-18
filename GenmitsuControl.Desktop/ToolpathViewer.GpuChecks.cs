@@ -315,6 +315,7 @@ public sealed partial class ToolpathViewer
 
             var cullProgram = BuildGpuCullingFixture();
             var hostWindow = ((HwndSource)PresentationSource.FromVisual(viewer)).Handle;
+            await CheckDepthColorsAsync(hostWindow, Check);
             Check(await ToolpathGpuRenderer.RejectsWrongThreadCreationForChecksAsync(hostWindow),
                 "native device creation rejects a worker thread before allocating a device for the UI window");
             // Two clusters are too far apart for one float origin to resolve the two
@@ -438,6 +439,69 @@ public sealed partial class ToolpathViewer
             if (drawing is DrawingGroup group)
                 foreach (var child in group.Children)
                 foreach (var descendant in Descendants(child)) yield return descendant;
+        }
+    }
+
+    private static async Task CheckDepthColorsAsync(IntPtr host, Action<bool, string> check)
+    {
+        // The lower stroke is drawn second. Flip the camera to distinguish depth
+        // testing from stacking strokes in source order or choosing the highest Z.
+        const string source = "G21G90\nG0X-5Y0Z2\nG1X5F600\nG0X0Y-4Z-2\nG1Y4\n" +
+            "G0X-5Y5Z-2\nG1X5Z2\n" +
+            // Equal-height parallel cuts one pixel apart, in opposite source orders.
+            "G0X-5Y-2Z-1\nG1X-3\nG0X-5Y-2.1\nG1X-3\n" +
+            "G0X3Y-2.1\nG1X5\nG0X3Y-2\nG1X5\n" +
+            // A one-pixel slope starts below the crossing and ends above it.
+            "G0X-2Y-4.6Z-1\nG1Y-3.4\nG0X-2Y-4Z-2\nG1X-1.9Z2\nG0Z100\n";
+        var job = GCodeParser.Parse(source, "depth-crossing.nc");
+        var geometry = ToolpathGpuRenderer.PrepareGeometry(job, CancellationToken.None);
+        using var gpu = await ToolpathGpuRenderer.CreateAsync(host, geometry, CancellationToken.None);
+        using var cpu = new ToolpathRenderWorker();
+        gpu.ColorByZ = true;
+        foreach (int sign in new[] { 1, -1 })
+        {
+            var camera = new ToolpathCamera(default, new Vector3D(sign, 0, 0), new Vector3D(0, 1, 0), 10, 0, 0, 160, 120);
+            async Task<byte[]> ReadGpu()
+            {
+                var timeout = Stopwatch.StartNew();
+                while (!gpu.Render(camera, 1, 1))
+                {
+                    if (timeout.Elapsed.TotalSeconds > 5) throw new TimeoutException("Depth test surface stayed busy.");
+                    await Task.Delay(1);
+                }
+                return gpu.CopyPixelsForChecks();
+            }
+            var gpuPixels = await ReadGpu();
+            var frame = await cpu.RenderAsync(new(job, default, camera.Right, camera.Up, 10, 0, 0,
+                160, 120, false, default, default, ColorByZ: true));
+            var software = new byte[160 * 120 * 4];
+            frame.Cuts.CopyPixels(software, 160 * 4, 0);
+            foreach (var (pixels, backend) in new[] { (gpuPixels, "GPU"), (software, "software") })
+            {
+                int Green(int x, int y) => pixels[(y * 160 + x) * 4 + 1];
+                int Red(int x, int y) => pixels[(y * 160 + x) * 4 + 2];
+                check(sign > 0 ? Green(80, 60) > 120 && Red(80, 60) < 8 :
+                        Green(80, 60) < 65 && Red(80, 60) > 45,
+                    $"{backend} depth shading shows the nearer crossing from {(sign > 0 ? "above" : "below")}");
+                check(Green(80 + 30 * sign, 10) > Green(80 - 30 * sign, 10) + 45,
+                    $"{backend} interpolates height along a sloped cut and excludes rapid clearance from the color range");
+                if (sign > 0)
+                {
+                    int Alpha(int x, int y) => pixels[(y * 160 + x) * 4 + 3];
+                    check(Alpha(40, 80) >= 245 && Alpha(120, 80) >= 245,
+                        $"{backend} coplanar fringes preserve full cut coverage in both source orders");
+                    check(Math.Abs(Green(60, 100) - Green(60, 97)) <= 4 && Alpha(60, 100) >= 245,
+                        $"{backend} selects the nearer crossing at the endpoint of a one-pixel sloped cut");
+                }
+            }
+            if (sign < 0)
+            {
+                gpu.ColorByZ = false;
+                var original = await ReadGpu();
+                int crossing = (60 * 160 + 80) * 4;
+                check(original[crossing + 2] == 0 && original[crossing + 1] >= 130 && original[crossing] >= 160,
+                    "disabling depth color restores the original cut coverage on the same native renderer");
+            }
         }
     }
 

@@ -15,7 +15,8 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
 {
     internal sealed record Request(GCodeProgram Program, Vector3D Center, Vector3D Right, Vector3D Up,
         double Scale, double PanX, double PanY, double Width, double Height, bool Interactive,
-        CancellationToken ProgramCancellation, CancellationToken Cancellation, double DeviceScaleX = 1, double DeviceScaleY = 1);
+        CancellationToken ProgramCancellation, CancellationToken Cancellation, double DeviceScaleX = 1, double DeviceScaleY = 1,
+        bool ColorByZ = false);
 
     internal sealed record Frame(BitmapSource Cuts, BitmapSource Rapids, int Segments, double PixelError,
         double Milliseconds, bool Interactive, Vector3D? CenterFocus, double CenterFocusDistance);
@@ -92,7 +93,7 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
                 {
                     if (work.FocusCompletion is { } focusCompletion)
                     {
-                        focusCompletion.TrySetResult(ResolveFocus(work.Request));
+                        focusCompletion.TrySetResult(ResolveOrbitFocus(work.Request));
                         continue;
                     }
                     // Finish a reusable model-space cache across camera changes;
@@ -100,7 +101,7 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
                     work.Request.ProgramCancellation.ThrowIfCancellationRequested();
                     EnsureInteractionPath(work.Request.Program, work.Request.ProgramCancellation);
                     work.Request.Cancellation.ThrowIfCancellationRequested();
-                    EnsureFineInteractionPath(work.Request);
+                    if (!work.Request.ColorByZ) EnsureFineInteractionPath(work.Request);
                     work.Request.Cancellation.ThrowIfCancellationRequested();
                     work.RenderCompletion!.TrySetResult(Render(work.Request));
                 }
@@ -115,6 +116,7 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
     {
         if (ReferenceEquals(_cachedProgram, program)) return;
         _cachedProgram = null;
+        _depthRangeProgram = null;
         _interactionPath = null;
         _interactionError = 0;
         _fineInteractionPath = null;
@@ -355,7 +357,14 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
         // the unrounded scale in both axes makes the stretched image drift from grid/tool markers.
         double pixelScaleX = width / request.Width, pixelScaleY = height / request.Height;
         double pixelScale = Math.Min(pixelScaleX, pixelScaleY);
-        var raster = new PathRaster(width, height, pixelScale, token);
+        var raster = new PathRaster(width, height, pixelScale, token, depthColor: request.ColorByZ);
+        if (request.ColorByZ)
+        {
+            RenderDepth(request, raster, pixelScaleX, pixelScaleY);
+            var picked = ResolveFocus(request);
+            return new Frame(raster.Bitmap(false), raster.Bitmap(true), raster.SegmentCount, 0,
+                watch.Elapsed.TotalMilliseconds, request.Interactive, picked.Position, picked.Distance);
+        }
         var screenTolerance = request.Interactive ? 1.5 : 0.65;
         PreviewVertex[]? cachedPath = null;
         double cacheError = 0;
@@ -430,6 +439,54 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
     }
 
     private static Vector3D Position(AxisPosition point) => new(point.X, point.Y, point.Z);
+
+    private GCodeProgram? _depthRangeProgram;
+    private double _minimumZ, _inverseZRange;
+
+    private void RenderDepth(Request request, PathRaster raster, double scaleX, double scaleY)
+    {
+        if (!ReferenceEquals(request.Program, _depthRangeProgram))
+        {
+            double min = double.PositiveInfinity, max = double.NegativeInfinity;
+            int i = 0;
+            foreach (var segment in request.Program.Segments)
+            {
+                if ((i++ & 4095) == 0) request.Cancellation.ThrowIfCancellationRequested();
+                if (segment.Rapid) continue;
+                min = Math.Min(min, Math.Min(segment.Start.Z, segment.End.Z));
+                max = Math.Max(max, Math.Max(segment.Start.Z, segment.End.Z));
+            }
+            _minimumZ = min;
+            _inverseZRange = max > min ? 1 / (max - min) : 0;
+            _depthRangeProgram = request.Program;
+        }
+        Vector3D direction = Vector3D.CrossProduct(request.Right, request.Up);
+        Vector3D previous = default, previousPixel = default;
+        bool rapid = false;
+        double dashDistance = 0;
+        double HeightAt(double z) => _inverseZRange == 0 ? 1 : (z - _minimumZ) * _inverseZRange;
+        void Start(Vector3D point, bool isRapid)
+        {
+            previous = point;
+            previousPixel = ProjectToRaster(point, request, scaleX, scaleY);
+            rapid = isRapid;
+            dashDistance = 0;
+        }
+        void Draw(Vector3D point)
+        {
+            var pixel = ProjectToRaster(point, request, scaleX, scaleY);
+            if (!rapid)
+                raster.SetDepthSegment(Vector3D.DotProduct(previous - request.Center, direction),
+                    Vector3D.DotProduct(point - request.Center, direction), HeightAt(previous.Z), HeightAt(point.Z));
+            raster.DrawLine(previousPixel.X, previousPixel.Y, pixel.X, pixel.Y, rapid, ref dashDistance);
+            previous = point;
+            previousPixel = pixel;
+        }
+        if (_sourceBlocks is { } blocks)
+            WalkVisibleBlocks(request.Program.Segments, blocks,
+                block => IntersectsViewport(block, request, 3 / Math.Min(scaleX, scaleY)), request.Cancellation, Start, Draw);
+        else WalkSource(request.Program, request.Cancellation, Start, Draw);
+    }
 
     private static SourceBlock[] BuildSourceBlocks(IReadOnlyList<ToolpathSegment> segments, CancellationToken token, int blockSize = 512)
     {
@@ -898,10 +955,15 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
 
     /// <summary>Cancelable antialiased coverage rasterization; native WPF never sees the huge path.</summary>
     private sealed partial class PathRaster(int width, int height, double pixelScale, CancellationToken token,
-        bool tightenRows = false, bool rapidOnly = false)
+        bool tightenRows = false, bool rapidOnly = false, bool depthColor = false)
     {
         private readonly byte[] _cuts = rapidOnly ? [] : new byte[width * height];
         private readonly byte[] _rapids = new byte[width * height];
+        private readonly double[]? _cameraDepth = depthColor ? new double[width * height] : null;
+        private readonly byte[]? _heights = depthColor ? new byte[width * height] : null;
+        private double _firstDepth, _lastDepth, _firstHeight, _lastHeight;
+        internal void SetDepthSegment(double firstDepth, double lastDepth, double firstHeight, double lastHeight) =>
+            (_firstDepth, _lastDepth, _firstHeight, _lastHeight) = (firstDepth, lastDepth, firstHeight, lastHeight);
         private int _operations;
         internal int SegmentCount { get; private set; }
         internal int CutCoverageBytes => _cuts.Length;
@@ -941,7 +1003,9 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
             var coverage = rapid ? _rapids : _cuts;
             if (length < 0.000001)
             {
-                Plot((int)Math.Round(steep ? y0 : x0), (int)Math.Round(steep ? x0 : y0), 180, coverage);
+                int px = (int)Math.Round(steep ? y0 : x0), py = (int)Math.Round(steep ? x0 : y0);
+                if (depthColor && !rapid) PlotDepth(px, py, 180, _firstDepth >= _lastDepth ? first : last);
+                else Plot(px, py, 180, coverage);
                 return;
             }
             double slope = Math.Abs(dx) > 0.000001 ? dy / dx : 0;
@@ -972,7 +1036,11 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
                     double px = x0 + t * dx, py = y0 + t * dy;
                     double distance = Math.Sqrt((x - px) * (x - px) + (row - py) * (row - py));
                     double amount = Math.Clamp(halfWidth + 0.5 - distance, 0, 1);
-                    if (amount > 0) Plot(steep ? row : x, steep ? x : row, (byte)Math.Round(amount * 255), coverage);
+                    if (amount <= 0) continue;
+                    int pixelX = steep ? row : x, pixelY = steep ? x : row;
+                    byte alpha = (byte)Math.Round(amount * 255);
+                    if (depthColor && !rapid) PlotDepth(pixelX, pixelY, alpha, first + (last - first) * (reversed ? 1 - t : t));
+                    else Plot(pixelX, pixelY, alpha, coverage);
                 }
             }
         }
@@ -984,7 +1052,19 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
             if (amount > coverage[index]) coverage[index] = amount;
         }
 
-        private static bool Clip(double direction, double distance, ref double first, ref double last)
+        private void PlotDepth(int x, int y, byte amount, double t)
+        {
+            if ((uint)x >= width || (uint)y >= height || amount == 0) return;
+            int index = y * width + x;
+            double depth = _firstDepth + t * (_lastDepth - _firstDepth);
+            if (_cuts[index] != 0 && (depth < _cameraDepth![index] ||
+                (depth == _cameraDepth[index] && amount <= _cuts[index]))) return;
+            _cameraDepth![index] = depth;
+            _cuts[index] = amount;
+            _heights![index] = (byte)Math.Round(Math.Clamp(_firstHeight + t * (_lastHeight - _firstHeight), 0, 1) * 255);
+        }
+
+        internal static bool Clip(double direction, double distance, ref double first, ref double last)
         {
             if (Math.Abs(direction) < 1e-20) return distance >= 0;
             double fraction = distance / direction;
@@ -1002,6 +1082,13 @@ internal sealed partial class ToolpathRenderWorker : IDisposable
             {
                 if ((i & 16383) == 0) token.ThrowIfCancellationRequested();
                 int alpha = coverage[i], at = i * 4;
+                if (!rapid && _heights is not null)
+                {
+                    int h = _heights[i];
+                    red = 68 - (68 * h + 127) / 255;
+                    green = 37 + (114 * h + 127) / 255;
+                    blue = 132 - (4 * h + 127) / 255;
+                }
                 pixels[at] = (byte)((blue * alpha + 127) / 255);
                 pixels[at + 1] = (byte)((green * alpha + 127) / 255);
                 pixels[at + 2] = (byte)((red * alpha + 127) / 255);

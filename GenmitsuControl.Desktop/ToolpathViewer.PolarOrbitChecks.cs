@@ -11,11 +11,55 @@ namespace GenmitsuControl.Desktop;
 
 public sealed partial class ToolpathViewer
 {
+    internal static IReadOnlyList<string> ValidateFusionBoxCaptures()
+    {
+        // November 17 orthographic captures used visible world width as the scale
+        // reference. Fusion's viewExtents changes meaning after a fit or box zoom.
+        var checks = new List<string>();
+        var viewer = new ToolpathViewer { _renderSuspended = true };
+        viewer.Measure(new Size(2560, 1202));
+        viewer.Arrange(new Rect(0, 0, 2560, 1202));
+        var samples = new (string View, Point Offset, Vector Size, double Magnification)[]
+        {
+            ("TOP", new(100, -200), new(400, 200), 5.4056),
+            ("TOP", new(-400, -250), new(150, 400), 2.8527),
+            ("TOP", new(-400, 100), new(800, 100), 3.0465),
+            ("TOP", new(-150, -150), new(300, 300), 3.7421),
+            ("TOP", new(-640, -300), new(1280, 601), 1.7895),
+            ("TOP", new(200, 100), new(60, 40), 27.5653),
+            ("TOP", new(800, -560), new(400, 200), 5.4056),
+            ("ISO", new(100, -200), new(400, 200), 2.9991),
+            ("ISO", new(-400, -250), new(150, 400), 2.7640),
+            ("ISO", new(-400, 100), new(800, 100), 2.0223),
+            ("ISO", new(-150, -150), new(300, 300), 2.9472)
+        };
+        var center = new Point(1280, 601);
+        foreach (var sample in samples)
+        {
+            viewer.SetView(sample.View);
+            viewer.UpdateScale();
+            var before = viewer.CurrentCamera();
+            var a = new Point(center.X + sample.Offset.X, center.Y + sample.Offset.Y);
+            var b = a + sample.Size;
+            var midpoint = (a - center) + sample.Size / 2;
+            var picked = before.Center + (before.Right * midpoint.X - before.Up * midpoint.Y) / before.Scale;
+            viewer.ZoomToBox(a, b);
+            var after = viewer.CurrentCamera();
+            var projected = after.Project(new AxisPosition(picked.X, picked.Y, picked.Z));
+            if (Math.Abs(after.Scale / before.Scale - sample.Magnification) > .00012 || (projected - center).Length > 1e-8)
+                throw new InvalidOperationException($"Fusion {sample.View} {sample.Size.X} × {sample.Size.Y} box replay failed.");
+            checks.Add($"Fusion {sample.View} box at ({sample.Offset.X}, {sample.Offset.Y}) reproduces its measured {sample.Magnification:F4}× scale and centre");
+        }
+        viewer.RaiseEvent(new RoutedEventArgs(UnloadedEvent));
+        return checks;
+    }
+
     /// <summary>World-space regressions for sideways orbit from a polar view, without hardware.</summary>
     internal static async Task<IReadOnlyList<string>> ValidatePolarOrbitAsync(bool requireGpu = false)
     {
         requireGpu |= Environment.GetEnvironmentVariable("MILLBEAM_REQUIRE_GPU_TESTS") == "1";
         var checks = new List<string>();
+        checks.AddRange(ValidateFusionBoxCaptures());
         void Check(bool condition, string description)
         {
             if (!condition) throw new InvalidOperationException("Polar orbit check failed: " + description);

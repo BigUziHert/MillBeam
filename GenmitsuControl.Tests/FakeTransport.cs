@@ -48,6 +48,7 @@ internal sealed class FakeTransport : IGrblTransport
     public TimeSpan HomeDelay { get; set; }
     public bool HoldWorkMove { get; set; }
     public bool IgnoreWorkMove { get; set; }
+    public bool RoundWorkMovesToSteps { get; set; }
     public int OmitWcoAfterWorkForQueries { get; set; }
     private AxisPosition? _workMoveTarget;
     private int _pendingWcoOmissions;
@@ -198,7 +199,8 @@ internal sealed class FakeTransport : IGrblTransport
     {
         if (_workMoveTarget is not { } target || !IsOpen) return;
         HoldWorkMove = false;
-        Machine = target;
+        double OnStep(double value, int setting) => Math.Round(value * Settings[setting], MidpointRounding.AwayFromZero) / Settings[setting];
+        Machine = RoundWorkMovesToSteps ? new(OnStep(target.X, 100), OnStep(target.Y, 101), OnStep(target.Z, 102)) : target;
         _workMoveTarget = null;
         State = "Idle";
     }

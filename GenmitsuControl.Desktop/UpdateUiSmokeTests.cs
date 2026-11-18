@@ -31,7 +31,8 @@ public partial class UpdateWindow
             } }
         } });
 
-        foreach (string scenario in new[] { "Up to date", "Newer release", "Unsigned installation", "Check failed", "Close during check", "Close during download", "Preparation failed", "Close during preparation" })
+        foreach (string scenario in new[] { "Up to date", "Newer release", "Close after download", "Change channel after download",
+            "Installed version changed", "Check failed", "Close during check", "Close during download", "Preparation failed", "Close during preparation" })
         {
             void Assert(bool condition, string description)
             {
@@ -78,8 +79,17 @@ public partial class UpdateWindow
                 if (scenario == "Close during preparation") await WaitForCancellation(token);
                 throw new UpdateException("Simulated installation preparation failure; no installer was started.");
             }
-            var window = new UpdateWindow(new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan }, "1.5.0-dev.1.1", FakePrepare,
-                signedInstallation: scenario != "Unsigned installation")
+            MainWindow? owner = null;
+            bool ownerClosed = false;
+            if (scenario == "Close after download")
+            {
+                owner = new MainWindow { ShowActivated = false, ShowInTaskbar = false,
+                    WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000, Top = -10000 };
+                owner.Closed += (_, _) => ownerClosed = true;
+                owner.Show();
+            }
+            var downloads = owner?.UpdateDownloads ?? new UpdateDownloadSession();
+            var window = new UpdateWindow(new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan }, "1.5.0-dev.1.1", FakePrepare, downloads)
             {
                 ShowActivated = false,
                 WindowStartupLocation = WindowStartupLocation.Manual,
@@ -106,12 +116,6 @@ public partial class UpdateWindow
                         Assert(window._release is null && window.UpdateStatus.Text.Contains("No newer release"), "an empty release list reports up to date");
                         Assert((string)window.UpdateAction.Content == "Check again", "up-to-date action offers another check");
                     }
-                    else if (scenario == "Unsigned installation")
-                    {
-                        Assert((string)window.UpdateAction.Content == "View release" && window.UpdateDetail.Text.Contains("manually"),
-                            "unsigned installations explain the one-time manual upgrade");
-                        Assert(requestCount == 1 && prepareCount == 0, "no installer or executable download starts during the check");
-                    }
                     else if (scenario == "Check failed")
                     {
                         Assert(window._release is null && window.UpdateStatus.Text == "Could not check for updates.", "HTTP failure is shown inside the update dialog");
@@ -120,7 +124,7 @@ public partial class UpdateWindow
                     }
                     else
                     {
-                        Assert(window._release?.Version == "1.5.1" && (string)window.UpdateAction.Content == "Download and install", "a newer release offers download and installation");
+                        Assert(window._release?.Version == "1.5.1" && (string)window.UpdateAction.Content == "Download update", "a newer GitHub release offers a download");
                         if (scenario == "Newer release")
                         {
                             window.DevelopmentCheck.IsChecked = false;
@@ -129,13 +133,29 @@ public partial class UpdateWindow
                         else
                         {
                             window.UpdateAction.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            if (scenario != "Close during download")
+                            {
+                                await WaitUntilAsync(() => !window._working);
+                                staged = window._downloaded;
+                                Assert(staged is not null && File.Exists(staged.FilePath) && prepareCount == 0
+                                    && (string)window.UpdateAction.Content == "Restart and install",
+                                    "a verified download waits for an explicit restart");
+                                if (scenario == "Change channel after download")
+                                {
+                                    window.DevelopmentCheck.IsChecked = false;
+                                    Assert(window._downloaded is null && !File.Exists(staged!.FilePath),
+                                        "changing channel discards the old verified download");
+                                }
+                                if (scenario is "Preparation failed" or "Close during preparation")
+                                    window.UpdateAction.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            }
                             if (scenario == "Preparation failed")
                             {
                                 await WaitUntilAsync(() => !window._working);
                                 Assert(prepareCount == 1 && window.UpdateStatus.Text == "The update was not installed.", "preparation failure keeps the application open with a clear error");
                                 Assert(window._release is null && window.UpdateAction.IsEnabled && (string)window.UpdateAction.Content == "Check again", "preparation failure permits a fresh check");
                             }
-                            else
+                            else if (scenario.StartsWith("Close during", StringComparison.Ordinal))
                             {
                                 await pendingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
                                 Assert(!window.UpdateAction.IsEnabled && !window.DevelopmentCheck.IsEnabled, "pending download or preparation disables duplicate actions");
@@ -145,6 +165,38 @@ public partial class UpdateWindow
                 }
                 Assert(window.Handoff is null, "no fake response starts or hands off to an installer");
                 window.Close();
+                if (scenario == "Close after download")
+                {
+                    var pending = staged ?? throw new InvalidOperationException("Missing session download.");
+                    Assert(prepareCount == 0 && File.Exists(pending.FilePath), "closing the dialog keeps the verified download for this session");
+                    using var offline = new HttpClient(new UpdateUiHttpHandler((_, _) => throw new InvalidOperationException("Unexpected network request on reopen.")));
+                    var reopened = new UpdateWindow(offline, "1.5.0-dev.1.1", FakePrepare, downloads)
+                    {
+                        ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000, Top = -10000
+                    };
+                    reopened.Show();
+                    Assert(ReferenceEquals(reopened._downloaded, pending) && reopened.DevelopmentCheck.IsChecked == true
+                        && (string)reopened.UpdateAction.Content == "Restart and install" && !reopened._working,
+                        "reopening the dialog restores the same verified file and channel without checking or downloading again");
+                    reopened.Close();
+                    owner!.Close();
+                    await WaitUntilAsync(() => ownerClosed);
+                    Assert(prepareCount == 0 && !File.Exists(pending.FilePath), "ordinary shutdown discards the download without installing it");
+                }
+                if (scenario == "Installed version changed")
+                {
+                    using var newClient = new HttpClient(new UpdateUiHttpHandler((_, _) => Task.FromResult(
+                        new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") })));
+                    var newer = new UpdateWindow(newClient, "1.6.0", FakePrepare, downloads)
+                    {
+                        ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000, Top = -10000
+                    };
+                    newer.Show();
+                    await WaitUntilAsync(() => !newer._working);
+                    Assert(newer._downloaded is null && newer._release is null && !File.Exists(staged!.FilePath) && prepareCount == 0,
+                        "a changed installed version removes the stale download and checks the release channel again");
+                    newer.Close();
+                }
                 if (scenario.StartsWith("Close during", StringComparison.Ordinal))
                 {
                     await pendingCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -157,6 +209,8 @@ public partial class UpdateWindow
             finally
             {
                 if (closedCount == 0) window.Close();
+                if (owner is not null && !ownerClosed) owner.Close();
+                downloads.Clear();
                 if (staged is not null)
                 {
                     File.Delete(staged.FilePath);

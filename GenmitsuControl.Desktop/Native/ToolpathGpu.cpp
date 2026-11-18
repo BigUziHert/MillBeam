@@ -50,6 +50,9 @@ namespace
         ComPtr<IDirect3DVertexDeclaration9> declaration;
         ComPtr<IDirect3DVertexShader9> vertexShader;
         ComPtr<IDirect3DPixelShader9> pixelShader;
+        ComPtr<IDirect3DVertexShader9> depthVertexShader;
+        ComPtr<IDirect3DPixelShader9> depthPixelShader;
+        ComPtr<IDirect3DSurface9> depthSurface, multisampleColor;
         ComPtr<IDirect3DSurface9> surface;
         int width = 0, height = 0, segmentCount = 0;
         std::vector<SourceBlock> blocks;
@@ -78,7 +81,16 @@ float4 CameraUp : register(c1);
 float4 Viewport : register(c2); // physical width, physical height, pixels per logical pixel, unused
 
 struct VertexInput { float2 corner : POSITION0; float3 first : TEXCOORD0; float3 last : TEXCOORD1; };
-struct VertexOutput { float4 position : POSITION0; float4 endpoints : TEXCOORD0; };
+struct VertexOutput { float4 position : POSITION0; float4 endpoints : TEXCOORD0;
+#ifdef CUT_DEPTH
+    float2 heights : TEXCOORD1;
+    float2 depths : TEXCOORD2;
+#endif
+};
+#ifdef CUT_DEPTH
+float4 Facing : register(c3);  // Project group-local XYZ to normalized camera depth.
+float4 Height : register(c4);  // XY = slope and bias mapping local Z to cutting height.
+#endif
 
 bool ClipSide(float direction, float distance, inout float first, inout float last)
 {
@@ -108,6 +120,10 @@ VertexOutput VertexMain(VertexInput input)
     {
         output.position = float4(2, 2, 0, 1);
         output.endpoints = 0;
+#ifdef CUT_DEPTH
+        output.heights = 0;
+        output.depths = 0;
+#endif
         return output;
     }
     last = first + span * end;
@@ -120,13 +136,40 @@ VertexOutput VertexMain(VertexInput input)
         + direction * ((input.corner.x * 2 - 1) * support) + normal * (input.corner.y * support);
     output.position = float4(position.x * 2 / Viewport.x - 1, 1 - position.y * 2 / Viewport.y, 0, 1);
     output.endpoints = float4(first, last);
+#ifdef CUT_DEPTH
+    float2 heightEnds = float2(input.first.z, input.last.z) * Height.x + Height.y;
+    float2 depthEnds = float2(dot(input.first, Facing.xyz), dot(input.last, Facing.xyz)) + Facing.w;
+    float2 clippedDepth = lerp(depthEnds.xx, depthEnds.yy, float2(begin, end));
+    output.depths = clippedDepth;
+    output.heights = lerp(heightEnds.xx, heightEnds.yy, float2(begin, end));
+    // An end-on pass shows the nearest endpoint, including for a downward plunge.
+    if (lengthSquared < 1e-12)
+    {
+        output.heights = clippedDepth.x >= clippedDepth.y ? output.heights.xx : output.heights.yy;
+        output.depths = max(clippedDepth.x, clippedDepth.y);
+    }
+#endif
     return output;
 }
 
-float4 PixelMain(float4 endpoints : TEXCOORD0, float2 pixel : VPOS) : COLOR0
+float4 PixelMain(float4 endpoints : TEXCOORD0,
+#ifdef CUT_DEPTH
+    float2 heights : TEXCOORD1, float2 depths : TEXCOORD2, out float sampleDepth : DEPTH,
+#endif
+    float2 pixel : VPOS) : COLOR0
 {
     float2 span = endpoints.zw - endpoints.xy;
     float lengthSquared = dot(span, span);
+#ifdef CUT_DEPTH
+    float fraction = saturate(dot(pixel - endpoints.xy, span) / max(1e-12, lengthSquared));
+    // The expanded cap vertices extend beyond the source endpoints. Determine
+    // depth at the nearest point on the source stroke, just like its height.
+    sampleDepth = lerp(depths.x, depths.y, fraction);
+    float h = saturate(lerp(heights.x, heights.y, fraction));
+    float4 color = float4(lerp(float3(68, 37, 132), float3(0, 151, 128), h) / 255, 1);
+#else
+    float4 color = float4(0, 140.0 / 255.0, 173.0 / 255.0, 1);
+#endif
     if (lengthSquared < 1e-12)
     {
         // Match the existing raster's point-sized projection, including midpoint-to-even
@@ -138,14 +181,22 @@ float4 PixelMain(float4 endpoints : TEXCOORD0, float2 pixel : VPOS) : COLOR0
         nearest.y += remainder.y > 0.5 || (remainder.y == 0.5 && frac(lower.y * 0.5) != 0) ? 1 : 0;
         float2 offset = abs(pixel - nearest);
         float pointAlpha = offset.x < 0.25 && offset.y < 0.25 ? 180.0 / 255.0 : 0;
-        return float4(0, 140.0 / 255.0, 173.0 / 255.0, 1) * pointAlpha;
+#ifdef CUT_DEPTH
+        clip(pointAlpha - 0.001);
+#endif
+        return color * pointAlpha;
     }
+#ifndef CUT_DEPTH
     float fraction = saturate(dot(pixel - endpoints.xy, span) / lengthSquared);
+#endif
     float distance = length(pixel - (endpoints.xy + span * fraction));
     float alpha = saturate(0.8 * Viewport.z + 0.5 - distance);
     // Premultiplied BGRA surface. MAX blending preserves the existing coverage union at
     // overlaps; source-over per segment would incorrectly darken dense toolpath regions.
-    return float4(0, 140.0 / 255.0, 173.0 / 255.0, 1) * alpha;
+#ifdef CUT_DEPTH
+    clip(alpha - 0.001);
+#endif
+    return color * alpha;
 }
 )hlsl";
 
@@ -234,19 +285,20 @@ float4 PixelMain(float4 endpoints : TEXCOORD0, float2 dash : TEXCOORD1, float2 p
 )hlsl";
 
     struct ShaderBytecode { ComPtr<ID3DBlob> vertex, pixel; };
-    ShaderBytecode compiledShaders[2];
+    ShaderBytecode compiledShaders[3];
     std::mutex shaderGate;
 
-    HRESULT CompileShaders(Renderer& renderer, const char* source, ShaderBytecode& code)
+    HRESULT CompileShaders(Renderer& renderer, const char* source, ShaderBytecode& code, bool depth)
     {
         ComPtr<ID3DBlob> vertexCode, pixelCode, errors;
-        HRESULT result = D3DCompile(source, std::strlen(source), "MillBeam toolpath", nullptr, nullptr,
+        const D3D_SHADER_MACRO defines[] = { {"CUT_DEPTH", "1"}, {nullptr, nullptr} };
+        HRESULT result = D3DCompile(source, std::strlen(source), "MillBeam toolpath", depth ? defines : nullptr, nullptr,
             "VertexMain", "vs_3_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS, 0,
             &vertexCode, &errors);
         if (FAILED(result)) return Fail(&renderer, result, "Compile vertex shader",
             errors ? static_cast<const char*>(errors->GetBufferPointer()) : nullptr);
         errors.Reset();
-        result = D3DCompile(source, std::strlen(source), "MillBeam toolpath", nullptr, nullptr,
+        result = D3DCompile(source, std::strlen(source), "MillBeam toolpath", depth ? defines : nullptr, nullptr,
             "PixelMain", "ps_3_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS, 0,
             &pixelCode, &errors);
         if (FAILED(result)) return Fail(&renderer, result, "Compile pixel shader",
@@ -256,20 +308,20 @@ float4 PixelMain(float4 endpoints : TEXCOORD0, float2 dash : TEXCOORD1, float2 p
         return S_OK;
     }
 
-    HRESULT CreateShaders(Renderer& renderer, bool rapid)
+    HRESULT CreateShaders(Renderer& renderer, bool rapid, bool depth = false)
     {
         std::lock_guard<std::mutex> lock(shaderGate);
-        auto& code = compiledShaders[rapid ? 1 : 0];
+        auto& code = compiledShaders[depth ? 2 : rapid ? 1 : 0];
         if (!code.vertex)
         {
-            HRESULT result = CompileShaders(renderer, rapid ? rapidShaderSource : shaderSource, code);
+            HRESULT result = CompileShaders(renderer, rapid ? rapidShaderSource : shaderSource, code, depth);
             if (FAILED(result)) return result;
         }
         HRESULT result = renderer.device->CreateVertexShader(static_cast<const DWORD*>(code.vertex->GetBufferPointer()),
-            &renderer.vertexShader);
+            depth ? renderer.depthVertexShader.ReleaseAndGetAddressOf() : renderer.vertexShader.ReleaseAndGetAddressOf());
         if (FAILED(result)) return Fail(&renderer, result, "Create vertex shader");
         result = renderer.device->CreatePixelShader(static_cast<const DWORD*>(code.pixel->GetBufferPointer()),
-            &renderer.pixelShader);
+            depth ? renderer.depthPixelShader.ReleaseAndGetAddressOf() : renderer.pixelShader.ReleaseAndGetAddressOf());
         if (FAILED(result)) return Fail(&renderer, result, "Create pixel shader");
         return S_OK;
     }
@@ -426,6 +478,7 @@ float4 PixelMain(float4 endpoints : TEXCOORD0, float2 dash : TEXCOORD1, float2 p
         const float* offsets;
         double sx, sy;
         int first, count, groupSize;
+        const float *depthAxes = nullptr, *depthOffsets = nullptr;
     };
 
     HRESULT DrawVisibleBlocks(Renderer& renderer, const float* right, const float* up, float pixelScale, const CutView* view)
@@ -451,6 +504,14 @@ float4 PixelMain(float4 endpoints : TEXCOORD0, float2 dash : TEXCOORD1, float2 p
             axes[7] = static_cast<float>(offset[1] * view->sy);
             HRESULT result = renderer.device->SetVertexShaderConstantF(0, axes, 2);
             if (FAILED(result)) return result;
+            if (view->depthAxes)
+            {
+                const float* axis = view->depthAxes;
+                const float* depth = view->depthOffsets + group * 2;
+                const float constants[8] = { axis[0], axis[1], axis[2], depth[0], axis[3], depth[1], 0, 0 };
+                result = renderer.device->SetVertexShaderConstantF(3, constants, 2);
+                if (FAILED(result)) return result;
+            }
             int count = std::min(end - first, view->groupSize);
             result = offset[2] > 0 ? DrawRange(renderer, first, count)
                 : DrawIntersectingRange(renderer, axes, axes + 4, pixelScale, first, first + count);
@@ -652,11 +713,41 @@ extern "C" __declspec(dllexport) HRESULT __cdecl MillBeamGpu_Resize(void* contex
         HRESULT result = renderer.device->CreateRenderTarget(width, height, D3DFMT_A8R8G8B8,
             D3DMULTISAMPLE_NONE, 0, FALSE, &surface, nullptr);
         if (FAILED(result)) return Fail(&renderer, result, "Create full-resolution surface");
+        renderer.depthSurface.Reset();
+        renderer.multisampleColor.Reset();
         renderer.surface = surface;
         renderer.width = width;
         renderer.height = height;
         return S_OK;
     });
+}
+
+static HRESULT PrepareDepthTargets(Renderer& renderer)
+{
+    if (!renderer.depthPixelShader)
+    {
+        HRESULT result = CreateShaders(renderer, false, true);
+        if (FAILED(result)) return result;
+    }
+    if (renderer.depthSurface) return S_OK;
+    HRESULT status = E_FAIL;
+    for (auto samples : { D3DMULTISAMPLE_4_SAMPLES, D3DMULTISAMPLE_2_SAMPLES, D3DMULTISAMPLE_NONE })
+    {
+        ComPtr<IDirect3DSurface9> color;
+        if (samples != D3DMULTISAMPLE_NONE && FAILED(renderer.device->CreateRenderTarget(
+            renderer.width, renderer.height, D3DFMT_A8R8G8B8, samples, 0, FALSE, &color, nullptr))) continue;
+        for (auto format : { D3DFMT_D24S8, D3DFMT_D16 })
+        {
+            status = renderer.device->CreateDepthStencilSurface(renderer.width, renderer.height,
+                format, samples, 0, TRUE, &renderer.depthSurface, nullptr);
+            if (SUCCEEDED(status))
+            {
+                renderer.multisampleColor = std::move(color);
+                return S_OK;
+            }
+        }
+    }
+    return Fail(&renderer, status, "Create depth-colored toolpath surface");
 }
 
 static HRESULT DrawToolpath(Renderer& renderer, const float* right4,
@@ -684,46 +775,88 @@ static HRESULT DrawToolpath(Renderer& renderer, const float* right4,
         timing->frequency->Issue(D3DISSUE_END);
         timing->start->Issue(D3DISSUE_END);
     }
-    HRESULT result = renderer.device->SetRenderTarget(0, renderer.surface.Get());
+    const bool depth = view && view->depthAxes;
+    if (depth)
+    {
+        HRESULT ready = PrepareDepthTargets(renderer);
+        if (FAILED(ready)) return ready;
+    }
+    else if (renderer.depthSurface)
+    {
+        renderer.device->SetDepthStencilSurface(nullptr);
+        renderer.depthSurface.Reset();
+        renderer.multisampleColor.Reset();
+    }
+    auto* target = depth && renderer.multisampleColor ? renderer.multisampleColor.Get() : renderer.surface.Get();
+    HRESULT result = renderer.device->SetRenderTarget(0, target);
     if (FAILED(result)) return drawFailure(result, "Bind toolpath surface");
+    if (depth)
+    {
+        result = renderer.device->SetDepthStencilSurface(renderer.depthSurface.Get());
+        if (FAILED(result)) return drawFailure(result, "Bind toolpath depth buffer");
+    }
     const D3DVIEWPORT9 viewport = { 0, 0, static_cast<DWORD>(renderer.width), static_cast<DWORD>(renderer.height), 0, 1 };
     renderer.device->SetViewport(&viewport);
     const RECT scissor = { 0, 0, renderer.width, renderer.height };
     renderer.device->SetScissorRect(&scissor);
     renderer.device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-    renderer.device->SetRenderState(D3DRS_ZENABLE, FALSE);
-    renderer.device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    renderer.device->SetRenderState(D3DRS_ZENABLE, depth);
+    renderer.device->SetRenderState(D3DRS_ZWRITEENABLE, depth);
+    if (depth) renderer.device->SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATEREQUAL);
     renderer.device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
     renderer.device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     renderer.device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    renderer.device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    renderer.device->SetRenderState(D3DRS_ALPHABLENDENABLE, !depth);
     renderer.device->SetRenderState(D3DRS_SRCBLEND, behindCuts ? D3DBLEND_INVDESTALPHA : D3DBLEND_ONE);
     renderer.device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
     renderer.device->SetRenderState(D3DRS_BLENDOP, behindCuts ? D3DBLENDOP_ADD : D3DBLENDOP_MAX);
     renderer.device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
     renderer.device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
     renderer.device->SetRenderState(D3DRS_DITHERENABLE, FALSE);
-    renderer.device->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, FALSE);
-    renderer.device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN
-        | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+    renderer.device->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, depth && renderer.multisampleColor);
+    constexpr DWORD colorChannels = D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN
+        | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA;
+    renderer.device->SetRenderState(D3DRS_COLORWRITEENABLE, colorChannels);
     if (!behindCuts)
     {
-        result = renderer.device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1, 0);
+        result = renderer.device->Clear(0, nullptr, D3DCLEAR_TARGET | (depth ? D3DCLEAR_ZBUFFER : 0), 0, 0, 0);
         if (FAILED(result)) return drawFailure(result, "Clear toolpath surface");
     }
     result = renderer.device->BeginScene();
     if (FAILED(result)) return drawFailure(result, "Begin toolpath render");
     const float viewportConstants[4] = { static_cast<float>(renderer.width), static_cast<float>(renderer.height), logicalPixelScale, 0 };
-    renderer.device->SetVertexShader(renderer.vertexShader.Get());
-    renderer.device->SetPixelShader(renderer.pixelShader.Get());
+    renderer.device->SetVertexShader(depth ? renderer.depthVertexShader.Get() : renderer.vertexShader.Get());
+    renderer.device->SetPixelShader(depth ? renderer.depthPixelShader.Get() : renderer.pixelShader.Get());
     renderer.device->SetVertexShaderConstantF(0, right4, 1);
     renderer.device->SetVertexShaderConstantF(1, up4, 1);
     renderer.device->SetVertexShaderConstantF(2, viewportConstants, 1);
     renderer.device->SetPixelShaderConstantF(2, viewportConstants, 1);
     renderer.device->SetVertexDeclaration(renderer.declaration.Get());
     renderer.device->SetIndices(renderer.indices.Get());
-    result = DrawVisibleBlocks(renderer, right4, up4, logicalPixelScale, view);
+    if (depth)
+    {
+        // Establish the frontmost surviving stroke at each sample before writing
+        // color. The next pass combines coverage only at that depth; an AA fringe
+        // of a coplanar cut cannot erase an earlier, fully covered cut pixel.
+        result = renderer.device->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+        if (SUCCEEDED(result)) result = DrawVisibleBlocks(renderer, right4, up4, logicalPixelScale, view);
+        if (SUCCEEDED(result)) result = renderer.device->SetRenderState(D3DRS_COLORWRITEENABLE, colorChannels);
+        if (SUCCEEDED(result)) result = renderer.device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        if (SUCCEEDED(result)) result = renderer.device->SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
+        if (SUCCEEDED(result)) result = renderer.device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    }
+    if (SUCCEEDED(result)) result = DrawVisibleBlocks(renderer, right4, up4, logicalPixelScale, view);
     const HRESULT ended = renderer.device->EndScene();
+    if (depth)
+    {
+        renderer.device->SetDepthStencilSurface(nullptr);
+        if (renderer.multisampleColor && SUCCEEDED(result) && SUCCEEDED(ended))
+        {
+            result = renderer.device->SetRenderTarget(0, renderer.surface.Get());
+            if (SUCCEEDED(result)) result = renderer.device->StretchRect(target, nullptr,
+                renderer.surface.Get(), nullptr, D3DTEXF_NONE);
+        }
+    }
     if (timing)
     {
         timing->end->Issue(D3DISSUE_END);
@@ -754,6 +887,21 @@ extern "C" __declspec(dllexport) HRESULT __cdecl MillBeamGpu_Render(void* contex
     return WithRenderer(context, [&](Renderer& renderer)
     {
         return DrawToolpath(renderer, right4, up4, logicalPixelScale, false);
+    });
+}
+
+extern "C" __declspec(dllexport) HRESULT __cdecl MillBeamGpu_RenderDepthCuts(void* context,
+    const float* right, const float* up, float pixelScale, const float* offsets, double sx, double sy,
+    int first, int count, int groupSize, const float* depthAxes, const float* depthOffsets) noexcept
+{
+    return WithRenderer(context, [&](Renderer& renderer) -> HRESULT
+    {
+        if (!offsets || !depthAxes || !depthOffsets || first < 0 || count < 0 ||
+            first > renderer.segmentCount - count || groupSize <= 0 || !(sx > 0 && sy > 0) ||
+            !std::isfinite(sx) || !std::isfinite(sy))
+            return Fail(&renderer, E_INVALIDARG, "Invalid depth-colored cut projection");
+        CutView view = { offsets, sx, sy, first, count, groupSize, depthAxes, depthOffsets };
+        return DrawToolpath(renderer, right, up, pixelScale, false, &view);
     });
 }
 

@@ -124,6 +124,18 @@ Test("Download rejects digest mismatch, truncated and oversized bodies", async (
     await ThrowsAsync(() => Bytes(payload[..^1]).DownloadAsync(DownloadRelease()), "size");
     await ThrowsAsync(() => Bytes(payload.Concat(new byte[1]).ToArray()).DownloadAsync(DownloadRelease()), "size");
 });
+Test("Download progress advances with received bytes and finishes after digest verification", async () =>
+{
+    byte[] bytes = new byte[240_000];
+    var client = Client((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) }));
+    var progress = new DownloadProgress();
+    using var verified = await client.DownloadAsync(DownloadRelease(Convert.ToHexString(SHA256.HashData(bytes)), bytes.Length), progress, default);
+    Check(progress.Values[0] == 0 && progress.Values[^1] == 100 && progress.Values.Any(p => p is > 0 and < 100)
+        && progress.Values.SequenceEqual(progress.Values.Distinct().Order()), "Download progress did not follow the byte count.");
+    var failedProgress = new DownloadProgress();
+    await ThrowsAsync(() => client.DownloadAsync(DownloadRelease(new string('0', 64), bytes.Length), failedProgress, default), "integrity");
+    Check(!failedProgress.Values.Contains(100), "Digest failure reported a verified download.");
+});
 Test("Reject insecure URL before any request", async () =>
 {
     var requests = 0;
@@ -173,9 +185,13 @@ Test("User cancellation remains cancellation, not a failed update", async () =>
 
 if (OperatingSystem.IsWindows())
 {
-    // All executable changes below stay in a unique temp fixture directory; these are signed Windows binaries,
-    // and the only process stopped by a test is the sleeping child created by that same test.
-    async Task<(PreparedUpdate Update, string Target, Process Parent)> Fixture(bool failsAtStartup = false, bool unsigned = false)
+    var oldUnsigned = new Lazy<Task<byte[]>>(() => UnsignedUpdateFixture.BuildAsync("MillBeam", "1.5.0"));
+    var newUnsigned = new Lazy<Task<byte[]>>(() => UnsignedUpdateFixture.BuildAsync("MillBeam", "1.6.0-dev.12.1"));
+    var otherProduct = new Lazy<Task<byte[]>>(() => UnsignedUpdateFixture.BuildAsync("Other test application", "1.6.0-dev.12.1"));
+    // All replacements run from unique temp folders. The signed-path fixtures use
+    // copies of Windows utilities. Unsigned fixtures run the installed PE as parent.
+    async Task<(PreparedUpdate Update, string Target, Process Parent)> Fixture(bool failsAtStartup = false,
+        byte[]? installedBytes = null, byte[]? incomingBytes = null)
     {
         var root = Path.Combine(Path.GetTempPath(), "MillBeam-update-tests", Guid.NewGuid().ToString("N"));
         var stage = Path.Combine(root, "stage");
@@ -183,18 +199,21 @@ if (OperatingSystem.IsWindows())
         var install = Directory.CreateDirectory(Path.Combine(root, "MillBeam [portable]"));
         var target = Path.Combine(install.FullName, "MillBeam.exe");
         var binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), failsAtStartup ? "findstr.exe" : "hostname.exe");
-        File.Copy(binary, target);
-        var bytes = unsigned ? Encoding.UTF8.GetBytes("Unsigned test fixture") : await File.ReadAllBytesAsync(binary);
+        if (installedBytes is null) File.Copy(binary, target);
+        else await File.WriteAllBytesAsync(target, installedBytes);
+        var bytes = incomingBytes ?? await File.ReadAllBytesAsync(binary);
         var download = Path.Combine(stage, "MillBeam.download");
         await File.WriteAllBytesAsync(download, bytes);
         var release = DownloadRelease(Convert.ToHexString(SHA256.HashData(bytes)), bytes.Length)
-            with { Version = FileVersionInfo.GetVersionInfo(target).ProductVersion! };
+            with { Version = FileVersionInfo.GetVersionInfo(download).ProductVersion! };
         var start = new ProcessStartInfo
         {
-            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
+            FileName = installedBytes is not null ? target :
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
             UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
         };
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60" }) start.ArgumentList.Add(arg);
+        if (installedBytes is not null) start.ArgumentList.Add("--wait");
+        else foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60" }) start.ArgumentList.Add(arg);
         return (new PreparedUpdate(release, download, stage), target, Process.Start(start)!);
     }
     async Task<string> WaitResult(string directory)
@@ -276,9 +295,49 @@ if (OperatingSystem.IsWindows())
         }
         finally { End(fixture.Parent); }
     });
-    Test("Installer rejects unsigned executable even with matching release digest", async () =>
+    Test("Unsigned portable installation upgrades and relaunches the newer verified executable", async () =>
     {
-        var fixture = await Fixture(unsigned: true);
+        var original = await oldUnsigned.Value;
+        var incoming = await newUnsigned.Value;
+        var fixture = await Fixture(installedBytes: original, incomingBytes: incoming);
+        try
+        {
+            Check(fixture.Update.Release.Version == "1.6.0-dev.12.1" &&
+                Version(fixture.Update.Release.Version).CompareTo(Version(FileVersionInfo.GetVersionInfo(fixture.Target).ProductVersion!)) > 0,
+                "The fixture must cross an actual product version boundary.");
+            var handoff = await UpdateInstaller.PrepareForProcessAsync(fixture.Update, fixture.Target, fixture.Parent, TimeSpan.FromSeconds(20));
+            Check((await File.ReadAllBytesAsync(fixture.Target)).SequenceEqual(original), "Update replaced the running application.");
+            End(fixture.Parent);
+            Check(await WaitResult(handoff.StagingDirectory) == "Installed", "Unsigned update failed.");
+            Check((await File.ReadAllBytesAsync(fixture.Target)).SequenceEqual(incoming)
+                && (await File.ReadAllBytesAsync(fixture.Target + ".previous")).SequenceEqual(original)
+                && await File.ReadAllTextAsync(fixture.Target + ".started") == fixture.Update.Release.Version,
+                "Updated bytes, backup or startup marker did not match the verified build.");
+        }
+        finally { if (!fixture.Parent.SafeHasExited()) End(fixture.Parent); }
+    });
+    Test("Unsigned installation refuses a wrong product, mismatched release version or altered bytes", async () =>
+    {
+        foreach (string mismatch in new[] { "product", "version", "bytes" })
+        {
+            var original = await oldUnsigned.Value;
+            var fixture = await Fixture(installedBytes: original, incomingBytes: await (mismatch == "product" ? otherProduct : newUnsigned).Value);
+            try
+            {
+                var update = fixture.Update;
+                if (mismatch == "version") update = update with { Release = update.Release with { Version = "1.7.0" } };
+                if (mismatch == "bytes") await File.AppendAllTextAsync(update.FilePath, "changed bytes");
+                await ThrowsAsync(() => UpdateInstaller.PrepareForProcessAsync(update, fixture.Target, fixture.Parent,
+                    TimeSpan.FromSeconds(10)), mismatch == "bytes" ? "integrity" : "product and release version");
+                Check((await File.ReadAllBytesAsync(fixture.Target)).SequenceEqual(original) && !File.Exists(fixture.Target + ".previous"),
+                    $"Rejected unsigned {mismatch} changed the installed executable.");
+            }
+            finally { End(fixture.Parent); }
+        }
+    });
+    Test("Existing signed installation rejects an unsigned executable even with matching release digest", async () =>
+    {
+        var fixture = await Fixture(incomingBytes: await newUnsigned.Value);
         try
         {
             await ThrowsAsync(() => UpdateInstaller.PrepareForProcessAsync(fixture.Update, fixture.Target, fixture.Parent, TimeSpan.FromSeconds(10)), "signatures");
@@ -349,6 +408,11 @@ return failed == 0 ? 0 : 1;
 sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handler(request, cancellationToken);
+}
+sealed class DownloadProgress : IProgress<int>
+{
+    internal List<int> Values { get; } = [];
+    public void Report(int percent) => Values.Add(percent);
 }
 static class ProcessExtensions
 {

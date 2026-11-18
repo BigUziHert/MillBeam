@@ -72,6 +72,7 @@ public sealed partial class GrblController
             await ReadCoordinatesAsync(linked.Token).ConfigureAwait(false);
             AxisPosition start;
             AxisPosition? rapidRates;
+            GrblMotionSettings? motionSettings;
             lock (_sync)
             {
                 RequireJobLocked(run);
@@ -80,12 +81,13 @@ public sealed partial class GrblController
                 if (confirmedWorkPosition is not null && !SamePosition(confirmedWorkPosition, start, PositionToleranceLocked()))
                     throw new InvalidOperationException("Work position changed after setup confirmation. Check work zero and tool again.");
                 rapidRates = GCodeParser.GetRapidRates(_settings);
+                motionSettings = GCodeParser.GetMotionSettings(_settings);
             }
             // Validation can cover millions of lines. Keep it cancellable and off the caller's
             // synchronization context; Stop/disconnect must remain responsive while preparing.
-            var validated = program.CanReuseAt(start, rapidRates) ? program :
+            var validated = program.CanReuseAt(start, rapidRates, motionSettings) ? program.WithVerifiedStart() :
                 await Task.Run(() => GCodeParser.Parse(program.SourceText, program.Name, start,
-                    linked.Token, rapidRates), linked.Token).ConfigureAwait(false);
+                    linked.Token, rapidRates, motionSettings), linked.Token).ConfigureAwait(false);
             if (!validated.HasMotion || validated.Lines.Count == 0)
                 throw new InvalidOperationException("The file does not contain a supported toolpath.");
             lock (_sync)

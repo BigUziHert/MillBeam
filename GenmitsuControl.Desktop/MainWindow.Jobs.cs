@@ -26,6 +26,8 @@ public partial class MainWindow
     private GrblController? _confirmationController;
     private AxisPosition? _confirmedWorkPosition;
     private CancellationTokenSource? _jobImportCancellation;
+    private CancellationTokenSource? _estimateCancellation;
+    private (GCodeProgram Program, AxisPosition? Rates, GrblMotionSettings? Limits)? _estimateRequest;
 
     private void InitializeJobWorkspace()
     {
@@ -80,9 +82,11 @@ public partial class MainWindow
             var input = await read();
             // Import is anchored to a neutral origin. Before running it is
             // rebuilt from the actual reported work position.
-            var rates = _controller?.Snapshot is { Connected: true } snapshot ? GCodeParser.GetRapidRates(snapshot.Settings) : null;
+            var settings = _controller?.Snapshot is { Connected: true } snapshot ? snapshot.Settings : null;
+            var rates = settings is null ? null : GCodeParser.GetRapidRates(settings);
+            var limits = settings is null ? null : GCodeParser.GetMotionSettings(settings);
             var parsed = await Task.Run(() => GCodeParser.Parse(input.Text, input.Name,
-                cancellationToken: cancellation.Token, rapidRates: rates), cancellation.Token);
+                cancellationToken: cancellation.Token, rapidRates: rates, motionSettings: limits), cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (!parsed.HasMotion) throw new FormatException("The file contains no supported toolpath moves.");
             if (_closing) return;
@@ -226,6 +230,7 @@ public partial class MainWindow
         var s = _controller?.Snapshot;
         var job = _controller?.Job;
         bool active = job?.IsActive == true;
+        RefreshPreviewEstimate(s, active);
         if (_runProgram is not null && _controller?.JobProgram is { } actualProgram && !ReferenceEquals(actualProgram, _displayedRunProgram))
         {
             if (!ReferenceEquals(_program, actualProgram)) JobViewer.SetProgram(actualProgram);
@@ -265,8 +270,11 @@ public partial class MainWindow
             string bounds = string.Create(CultureInfo.CurrentCulture, $"{(p.Max.X - p.Min.X) / unit:0.##} × {(p.Max.Y - p.Min.Y) / unit:0.##} × {(p.Max.Z - p.Min.Z) / unit:0.##} {UnitSymbol}");
             JobDetails.Text = $"Path bounds: {bounds}\nEstimated: {Duration(p.EstimatedDuration)}\nUnits: {(p.UsesInches ? "includes inches (G20)" : "millimeters (G21)")}"
                 + (p.ToolNumber is int tool ? $"\nTool: T{tool}" + (p.RequiresInitialToolSetup ? " (manual setup)" : "") : "")
-                + (p.RapidRates is null ? "\nEstimate excludes acceleration. Offline rapid estimate: 1,000 mm/min."
-                    : "\nEstimate uses controller rapid rates and excludes acceleration.")
+                + (p.MotionSettings is not null ? p.RapidRates is not null
+                    ? "\nUses controller acceleration, cornering and axis rates at 100% override."
+                    : "\nUses controller acceleration and cornering. Rapid estimate: 1,000 mm/min."
+                    : p.RapidRates is null ? "\nConstant-speed estimate. Offline rapid: 1,000 mm/min."
+                    : "\nUses controller rapid rates. Acceleration settings unavailable.")
                 + (p.RequiresStartPosition ? "\nOffline preview assumes a 0,0,0 start. Actual work position is applied before running." : "");
         }
         else JobDetails.Text = "Import a file to inspect its toolpath.";
@@ -288,6 +296,12 @@ public partial class MainWindow
                 ? $"Install tool T{_program.ToolNumber}, then check the work zero and travel path."
                 : "Check the work zero, tool, and travel path before starting."
             : "Start sends this file to the connected controller.");
+        if (ready && !active && _jobImportError is null && s!.Settings.TryGetValue(22, out var homing) && homing == 0)
+        {
+            const string travel = "Homing is off. Only path size is checked. Verify remaining travel from the start.";
+            JobMessageText.Text = (manualToolSetup ? $"Install tool T{_program!.ToolNumber}. " : "") + travel;
+            WorkZeroCheck.ToolTip += " " + travel;
+        }
         JobMessageText.ToolTip = JobMessageText.Text;
         double progress = thisJob ? job!.Progress : 0;
         JobProgressBar.Value = progress * 100;
@@ -295,6 +309,45 @@ public partial class MainWindow
         JobProgressBar.ToolTip = "Commands accepted by GRBL. Completion waits for the machine to report Idle.";
         JobLineText.Text = thisJob ? $"{job!.AcknowledgedLines:N0} / {job.TotalLines:N0} accepted · line {job.CurrentSourceLine:N0}" : "No commands sent";
         JobElapsedText.Text = "Elapsed  " + Duration(_jobClock.Elapsed);
+    }
+
+    private async void RefreshPreviewEstimate(ControllerSnapshot? snapshot, bool active)
+    {
+        if (_closing || _importing || active || _program is null || snapshot?.Connected != true)
+        {
+            _estimateCancellation?.Cancel();
+            _estimateRequest = null;
+            return;
+        }
+        if (!snapshot.CanMutate) return;
+        var program = _program;
+        var rates = GCodeParser.GetRapidRates(snapshot.Settings);
+        var limits = GCodeParser.GetMotionSettings(snapshot.Settings);
+        if (rates == program.RapidRates && limits == program.MotionSettings)
+        {
+            _estimateCancellation?.Cancel();
+            _estimateRequest = null;
+            return;
+        }
+        var request = (program, rates, limits);
+        if (_estimateRequest == request) return;
+        _estimateCancellation?.Cancel();
+        using var cancellation = new CancellationTokenSource();
+        _estimateCancellation = cancellation;
+        _estimateRequest = request;
+        try
+        {
+            var retimed = await Task.Run(() => GCodeParser.Retime(program, rates, limits, cancellation.Token), cancellation.Token);
+            if (cancellation.IsCancellationRequested || _closing || !ReferenceEquals(program, _program) || _controller?.Job.IsActive == true) return;
+            if (ReferenceEquals(program, _runProgram)) _runProgram = retimed;
+            _program = retimed;
+            JobViewer.SetProgram(retimed);
+            JobViewer.SetProgress(PreviewSlider.Value);
+            RenderJobState();
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception ex) { if (!cancellation.IsCancellationRequested) AppendLog("[Job] Preview estimate: " + ex.Message); }
+        finally { if (ReferenceEquals(_estimateCancellation, cancellation)) _estimateCancellation = null; }
     }
 
     private static string Duration(TimeSpan value) => value.TotalHours >= 1
