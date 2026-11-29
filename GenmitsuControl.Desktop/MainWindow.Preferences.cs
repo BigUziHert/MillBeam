@@ -108,6 +108,8 @@ public partial class MainWindow
         _preferences.ReverseWheelZoom = ReverseZoom.IsChecked == true;
         _preferences.ShowStatusReports = ShowStatusCheck.IsChecked == true;
         _preferences.ConsoleExpanded = ConsoleExpander.IsExpanded;
+        // Also recorded on every toggle; read back here so a save always matches the control.
+        _preferences.KeyboardJog = KeyboardJogToggle.IsChecked == true;
         _preferences.CommandHistory = _commandHistory.TakeLast(UserPreferences.SavedCommandCount).ToArray();
         // Maximized and minimized windows report their normal bounds through RestoreBounds.
         // An off-screen or never-shown window keeps the placement saved earlier.

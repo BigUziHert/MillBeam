@@ -81,8 +81,9 @@ public partial class MainWindow
         FeedOverrideText.Text = Percent(connected ? s!.FeedOverride : null);
         SpindleOverrideText.Text = Percent(connected ? s!.SpindleOverride : null);
         // GRBL accepts overrides during jobs, jogs, homing and holds, so busy does not disable them.
-        // During the connect handshake Core is not ready yet and would refuse the byte.
-        bool canOverride = connected && !_closing && s!.State != "Connecting";
+        // During the connect handshake Core is not ready yet and would refuse the byte: its first
+        // status report already replaces "Connecting" while the settings readback is still running.
+        bool canOverride = connected && !_closing && !_connectInProgress && s!.State != "Connecting";
         foreach (var button in OverrideButtons) button.IsEnabled = canOverride;
         int? rapid = connected ? s!.RapidOverride : null;
         HighlightRapidOverride(RapidOverride25, rapid == 25);

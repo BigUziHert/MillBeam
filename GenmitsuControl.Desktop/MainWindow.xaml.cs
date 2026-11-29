@@ -45,6 +45,8 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _uiTimer;
     private bool _uiBusy;
     private bool _pauseResumeInProgress;
+    // Core reports Connected before its readback completes, but accepts real-time bytes only once ready.
+    private bool _connectInProgress;
     private bool _displayInches;
     private readonly Dictionary<ComboBox, (double Millimeters, string DisplayText)> _unitValues = new();
     private readonly Dictionary<ComboBox, Dictionary<string, double>> _unitPresets = new();
@@ -173,7 +175,9 @@ public partial class MainWindow : Window
         _controller.Log += line => QueueControllerLog(connectedController, line);
         _controller.StateChanged += () => QueueControllerStateRefresh(connectedController);
         AppendLog(_usingSimulator ? "SIMULATOR: fresh demo session. No serial port is opened and no physical machine is controlled." : $"Opening {port} at 115200 baud, 8-N-1.");
-        await _controller.ConnectAsync();
+        _connectInProgress = true;
+        try { await _controller.ConnectAsync(); }
+        finally { _connectInProgress = false; }
         // Only a port that actually connected is preselected at the next start.
         _preferences.Port = port;
         QueuePreferencesSave();
@@ -691,6 +695,10 @@ public partial class MainWindow : Window
         _closing = true;
         IsEnabled = false;
         _uiTimer.Stop();
+        // A held key or jog button stops now, not at its next heartbeat, and a probe
+        // dialog never outlives the window. Neither waits, so closing is not delayed.
+        CancelJogInput();
+        _probeWindow?.Close();
         StopPreview();
         CancelJobImport();
         _estimateCancellation?.Cancel();
