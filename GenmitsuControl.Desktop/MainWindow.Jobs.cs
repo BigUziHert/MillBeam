@@ -224,10 +224,11 @@ public partial class MainWindow
     private static string? SetupFingerprint(ControllerSnapshot? s) => s?.Connected == true
         ? FormattableString.Invariant($"{s.Mode}|{s.ActiveCoordinateSystem}|{s.G54Offset?.X:R},{s.G54Offset?.Y:R},{s.G54Offset?.Z:R}|{s.WorkPosition?.X:R},{s.WorkPosition?.Y:R},{s.WorkPosition?.Z:R}") : null;
 
-    private void RenderJobState()
+    private void RenderJobState() => RenderJobState(_controller?.Snapshot);
+
+    private void RenderJobState(ControllerSnapshot? s)
     {
         if (StartJobButton is null) return;
-        var s = _controller?.Snapshot;
         var job = _controller?.Job;
         bool active = job?.IsActive == true;
         RefreshPreviewEstimate(s, active);
@@ -309,6 +310,7 @@ public partial class MainWindow
         JobProgressBar.ToolTip = "Commands accepted by GRBL. Completion waits for the machine to report Idle.";
         JobLineText.Text = thisJob ? $"{job!.AcknowledgedLines:N0} / {job.TotalLines:N0} accepted · line {job.CurrentSourceLine:N0}" : "No commands sent";
         JobElapsedText.Text = "Elapsed  " + Duration(_jobClock.Elapsed);
+        FitLayout();
     }
 
     private async void RefreshPreviewEstimate(ControllerSnapshot? snapshot, bool active)

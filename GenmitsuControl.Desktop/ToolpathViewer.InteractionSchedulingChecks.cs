@@ -85,9 +85,9 @@ public sealed partial class ToolpathViewer
             Check(retainedOneWaiter && viewer.RenderPending
                 && viewer.GetPublishedPathCamera() == published && viewer.PublishedViewVersion == publishedVersion,
                 "the reversal burst preserves its existing task and displayed camera until WPF can publish the latest view");
-            Check(MatchesOrbitForChecks(viewer, (expected.Direction, expected.Right, expected.Up)) && viewer._detailTimer.IsEnabled
-                && viewer.DetailTimerRestartCount == timerRestarts + burst + 1,
-                "coalesced reversals retain the exact final trackball orientation and the original per-input detail-timer restart behavior");
+            Check(MatchesOrbitForChecks(viewer, (expected.Direction, expected.Right, expected.Up)) && !viewer._detailTimer.IsEnabled
+                && viewer.DetailTimerRestartCount == timerRestarts,
+                "coalesced reversals retain the exact final trackball orientation without scheduling a timer for captured input");
 
             // Do not call RequestPathRender, UpdateLayout, or OnRender here. Normal
             // WPF invalidation and composition must make progress without test pumping.
@@ -100,9 +100,9 @@ public sealed partial class ToolpathViewer
 
             long stationaryVersion = viewer.PublishedViewVersion;
             await Task.Delay(220);
-            Check(viewer.IsMouseCaptured && viewer.RenderIsInteractive && viewer._detailTimer.IsEnabled
-                && viewer.DetailTimerRestartCount == timerRestarts + burst + 1 && viewer.PublishedViewVersion == stationaryVersion,
-                "the original detail timer leaves a stationary captured drag interactive without publishing redundant frames");
+            Check(viewer.IsMouseCaptured && viewer.RenderIsInteractive && !viewer._detailTimer.IsEnabled
+                && viewer.DetailTimerRestartCount == timerRestarts && viewer.PublishedViewVersion == stationaryVersion,
+                "a stationary captured drag waits for release without scheduling redundant timer ticks or frames");
             await CheckBoundedCompositorWait();
 
             viewer.ReleaseMouseCapture();

@@ -1,0 +1,327 @@
+diff --git a/GenmitsuControl.Desktop/GenmitsuControl.Desktop.csproj b/GenmitsuControl.Desktop/GenmitsuControl.Desktop.csproj
+index 2fcbbed..e6b8ad8 100644
+--- a/GenmitsuControl.Desktop/GenmitsuControl.Desktop.csproj
++++ b/GenmitsuControl.Desktop/GenmitsuControl.Desktop.csproj
+@@ -12,6 +12,7 @@
+     <Product>MillBeam</Product>
+     <AssemblyTitle>MillBeam</AssemblyTitle>
+     <ApplicationIcon>Assets/MillBeam.ico</ApplicationIcon>
++    <ApplicationManifest Condition="'$(BuildViewerD3D11)' == 'true'">D3D11Comparison.manifest</ApplicationManifest>
+     <Description>GRBL milling and laser setup controller for the PROVerXL 6050 Plus</Description>
+   </PropertyGroup>
+   <ItemGroup><ProjectReference Include="../GenmitsuControl.Core/GenmitsuControl.Core.csproj" /></ItemGroup>
+@@ -42,4 +43,16 @@
+     <Delete Files="$(TargetDir)MillBeam.ViewerGpu.dll" Condition="'$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDll)')" />
+     <Delete Files="$(PublishDir)MillBeam.ViewerGpu.dll" Condition="'$(PublishDir)' != '' and ('$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDll)'))" />
+   </Target>
++  <Target Name="BuildExperimentalViewerD3D11" BeforeTargets="AssignTargetPaths"
++          Condition="'$(BuildViewerD3D11)' == 'true' and '$(DesignTimeBuild)' != 'true'">
++    <PropertyGroup>
++      <_D3D11Directory>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/$(IntermediateOutputPath)native-d3d11'))</_D3D11Directory>
++    </PropertyGroup>
++    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)/../scripts/build-viewer-gpu.ps1&quot; -D3D11 -RequireToolchain -SourcePath &quot;$(MSBuildProjectDirectory)/../tools/renderer-comparison/native/D3D11Renderer.cpp&quot; -OutputDirectory &quot;$(_D3D11Directory)&quot;" />
++    <ItemGroup>
++      <None Include="$(_D3D11Directory)/MillBeam.ViewerD3D11.dll" TargetPath="MillBeam.ViewerD3D11.dll"
++            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
++      <FileWrites Include="$(_D3D11Directory)/*" />
++    </ItemGroup>
++  </Target>
+ </Project>
+diff --git a/GenmitsuControl.Desktop/ToolpathGpuRenderer.cs b/GenmitsuControl.Desktop/ToolpathGpuRenderer.cs
+index 621d347..a60e206 100644
+--- a/GenmitsuControl.Desktop/ToolpathGpuRenderer.cs
++++ b/GenmitsuControl.Desktop/ToolpathGpuRenderer.cs
+@@ -119,24 +119,7 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
+             if (segment.Rapid) rapids.Add(new(start, end, !previousRapid || start != previousEnd)); else cuts++;
+             previousRapid = segment.Rapid; previousEnd = end;
+         }
+-        var simplified = new List<(double Tolerance, Vector3D[] Endpoints)>();
+-        if (cuts >= 100_000)
+-        {
+-            double extent = (new Vector3D(program.Max.X, program.Max.Y, program.Max.Z)
+-                - new Vector3D(program.Min.X, program.Min.Y, program.Min.Z)).Length;
+-            int budget = Math.Min(80_000, cuts / 12);
+-            foreach (double divisor in new[] { 4_096d, 32_768d, 262_144d })
+-            {
+-                double tolerance = extent / divisor;
+-                var pairs = ToolpathRenderWorker.TrySimplifyGpuCuts(program, tolerance, budget, token);
+-                if (pairs == null) break;
+-                // If two levels have the same count, keep the finer bound. A denser
+-                // level is retained only when it buys a distinct scale range.
+-                if (simplified.Count > 0 && pairs.Length == simplified[^1].Endpoints.Length)
+-                    simplified.RemoveAt(simplified.Count - 1);
+-                simplified.Add((tolerance, pairs));
+-            }
+-        }
++        var simplified = PrepareSimplifiedCutLevels(program, cuts, token);
+         int total = checked(cuts + simplified.Sum(level => level.Endpoints.Length / 2));
+         var vertices = new float[checked(total * 6)];
+         var groups = new List<CutGroup>();
+@@ -200,6 +183,30 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
+         return new PreparedGeometry(origin, cuts, vertices, levels.ToArray(), rapids.ToArray(), focusIndex.Complete());
+     }
+ 
++    internal static List<(double Tolerance, Vector3D[] Endpoints)> PrepareSimplifiedCutLevels(
++        GCodeProgram program, int cuts, CancellationToken token)
++    {
++        var simplified = new List<(double Tolerance, Vector3D[] Endpoints)>();
++        if (cuts >= 100_000)
++        {
++            double extent = (new Vector3D(program.Max.X, program.Max.Y, program.Max.Z)
++                - new Vector3D(program.Min.X, program.Min.Y, program.Min.Z)).Length;
++            int budget = Math.Min(80_000, cuts / 12);
++            foreach (double divisor in new[] { 4_096d, 32_768d, 262_144d })
++            {
++                double tolerance = extent / divisor;
++                var pairs = ToolpathRenderWorker.TrySimplifyGpuCuts(program, tolerance, budget, token);
++                if (pairs == null) break;
++                // If two levels have the same count, keep the finer bound. A denser
++                // level is retained only when it buys a distinct scale range.
++                if (simplified.Count > 0 && pairs.Length == simplified[^1].Endpoints.Length)
++                    simplified.RemoveAt(simplified.Count - 1);
++                simplified.Add((tolerance, pairs));
++            }
++        }
++        return simplified;
++    }
++
+     // Create/release the D3D9Ex device on its HWND thread. No D3DImage uses the
+     // device during upload. D3DCREATE_MULTITHREADED allows the worker to fill the
+     // buffer, and the owner awaits that worker before disposing on cancellation.
+diff --git a/GenmitsuControl.Desktop/ToolpathViewer.Gpu.cs b/GenmitsuControl.Desktop/ToolpathViewer.Gpu.cs
+index 0b89739..19c4218 100644
+--- a/GenmitsuControl.Desktop/ToolpathViewer.Gpu.cs
++++ b/GenmitsuControl.Desktop/ToolpathViewer.Gpu.cs
+@@ -34,7 +34,7 @@ public sealed partial class ToolpathViewer
+         internal bool Ready { get; set; }
+         internal Task Completion { get; set; } = Task.CompletedTask;
+     }
+-    internal bool UsesGpuRendering => _gpuDisplaying;
++    internal bool UsesGpuRendering => _nativeDisplayed || _gpuDisplaying;
+     internal double GpuRenderMilliseconds => _gpuRenderer?.GpuMilliseconds ?? -1;
+     internal string? GpuFallbackReason { get; private set; }
+     // Offline A/B harness only; set before loading a program so retained layers agree.
+@@ -60,6 +60,7 @@ public sealed partial class ToolpathViewer
+ 
+     private void OnRapidVisibilityChanged()
+     {
++        if (_nativePresenter is not null) { InvalidateGeometry(); return; }
+         if (!ShowRapids)
+         {
+             if (_gpuRapidOverlayDisplayed && _gpuRapidRenderer is { UsesCutSurface: true }) InvalidateGeometry();
+@@ -80,6 +81,7 @@ public sealed partial class ToolpathViewer
+ 
+     private void ResetGpuRenderer()
+     {
++        StopNativePresenter();
+         InvalidateGpuRapidFrame();
+         // A cancelled preparation owns its old buffers until it exits. A new program
+         // gets a new layer, and the completion cannot publish into the replacement.
+diff --git a/GenmitsuControl.Desktop/ToolpathViewer.GpuRapidOverlay.cs b/GenmitsuControl.Desktop/ToolpathViewer.GpuRapidOverlay.cs
+index 0e31072..88bef5b 100644
+--- a/GenmitsuControl.Desktop/ToolpathViewer.GpuRapidOverlay.cs
++++ b/GenmitsuControl.Desktop/ToolpathViewer.GpuRapidOverlay.cs
+@@ -18,6 +18,7 @@ public sealed partial class ToolpathViewer
+     private bool HasCurrentGpuRapidOverlay => _gpuRapidOverlayDisplayed && (_gpuRapidRenderer is { HasFrame: true } or { UsesCutSurface: true })
+         && _gpuRapidOverlayCamera is { } rapid && _pathCamera is { } path && SameProjection(rapid, path);
+     internal string GpuRapidDisplayMode => !ShowRapids ? "Hidden"
++        : _nativeDisplayed ? _nativePublication?.Rapids > 0 ? "D3D11Retained" : "Hidden"
+         : _gpuDisplaying && HasCurrentGpuRapidOverlay ? "GpuInteractive"
+         : _gpuDisplaying && HasCurrentGpuRapidLayer ? _gpuRapidFullResolution ? "CpuFull" : "CpuReduced"
+         : !_gpuDisplaying && _pathFrame is { } frame ? frame.Interactive ? "CpuReduced" : "CpuFull" : "Hidden";
+diff --git a/GenmitsuControl.Desktop/ToolpathViewer.Scene.cs b/GenmitsuControl.Desktop/ToolpathViewer.Scene.cs
+index fc9f844..e004f08 100644
+--- a/GenmitsuControl.Desktop/ToolpathViewer.Scene.cs
++++ b/GenmitsuControl.Desktop/ToolpathViewer.Scene.cs
+@@ -216,7 +216,7 @@ public sealed partial class ToolpathViewer
+ 
+     private bool TryResolveOrbitFocus()
+     {
+-        if (_gpuDisplaying) return false;
++        if (UsesGpuRendering) return false;
+         if (_pathCamera is not { } published || _pathFrame is not { } frame) return false;
+         UpdateScale();
+         var current = CurrentCamera();
+@@ -261,6 +261,7 @@ public sealed partial class ToolpathViewer
+         // other's pending work. GPU-prepared geometry already includes the pick index.
+         _focusWorker ??= new ToolpathRenderWorker();
+         if (_gpuRenderer is { } renderer) _focusWorker.SetPreparedFocusIndex(renderer.FocusIndex);
++        else if (_nativePresenter?.FocusIndex is { } nativeIndex) _focusWorker.SetPreparedFocusIndex(nativeIndex);
+         var request = new ToolpathRenderWorker.Request(_program!, camera.Center, camera.Right, camera.Up,
+             camera.Scale, camera.PanX, camera.PanY, camera.Width, camera.Height, _interactiveRender,
+             _programRenderCancellation.Token, cancellation.Token);
+diff --git a/GenmitsuControl.Desktop/ToolpathViewer.cs b/GenmitsuControl.Desktop/ToolpathViewer.cs
+index d221cac..b3f23d1 100644
+--- a/GenmitsuControl.Desktop/ToolpathViewer.cs
++++ b/GenmitsuControl.Desktop/ToolpathViewer.cs
+@@ -35,7 +35,11 @@ public sealed partial class ToolpathViewer : FrameworkElement
+ 
+     public static readonly DependencyProperty DisplayInchesProperty = DependencyProperty.Register(
+         nameof(DisplayInches), typeof(bool), typeof(ToolpathViewer),
+-        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender));
++        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender, (sender, _) =>
++        {
++            var viewer = (ToolpathViewer)sender;
++            if (viewer._nativeRequested) viewer.InvalidateGeometry();
++        }));
+ 
+     public bool ShowRapids
+     {
+@@ -105,11 +109,13 @@ public sealed partial class ToolpathViewer : FrameworkElement
+     internal long PublishedRenderVersion { get; private set; }
+     internal long DesiredViewVersion { get; private set; }
+     internal long PublishedViewVersion { get; private set; }
+-    internal int RenderedSegmentCount => _gpuDisplaying && _gpuRenderer is { } renderer
++    internal int RenderedSegmentCount => _nativeDisplayed && _nativePublication is { } native ? native.Cuts + native.Rapids
++        : _gpuDisplaying && _gpuRenderer is { } renderer
+         ? renderer.PublishedCutCount + (ShowRapids ? renderer.Rapids.Length : 0) : _pathFrame?.Segments ?? 0;
+-    internal double RenderMilliseconds => _gpuDisplaying ? _gpuMilliseconds : _pathFrame?.Milliseconds ?? 0;
++    internal double RenderMilliseconds => _nativeDisplayed ? _nativePublication?.DrawAndPresentMilliseconds ?? 0
++        : _gpuDisplaying ? _gpuMilliseconds : _pathFrame?.Milliseconds ?? 0;
+     internal double RenderPixelError => _gpuDisplaying ? _gpuPixelError : _pathFrame?.PixelError ?? 0;
+-    internal bool RenderIsInteractive => _gpuDisplaying ? _interactiveRender : _pathFrame?.Interactive ?? false;
++    internal bool RenderIsInteractive => UsesGpuRendering ? _interactiveRender : _pathFrame?.Interactive ?? false;
+     internal double ZoomFactor => _zoom;
+     // Offline comparison switch: keep the old compositor/focus policy available
+     // in the same binary so fast-drag measurements compare identical geometry.
+@@ -120,6 +126,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
+ 
+     public ToolpathViewer()
+     {
++        InitializeNativeHost();
+         Focusable = true;
+         ClipToBounds = true;
+ 
+@@ -261,7 +268,14 @@ public sealed partial class ToolpathViewer : FrameworkElement
+         if (_geometryDirty && !_renderSuspended) RequestPathRender();
+         // Present one camera snapshot for the whole scene. A cached path may lag
+         // the desired camera during interaction, but its grid and markers must not.
+-        _displayedCamera = (_gpuDisplaying || _pathFrame is not null) && _pathCamera is { } camera ? camera : CurrentCamera();
++        _displayedCamera = (UsesGpuRendering || _pathFrame is not null) && _pathCamera is { } camera ? camera : CurrentCamera();
++        if (_nativeDisplayed && _nativeHost is not null)
++        {
++            using var chrome = _nativeHost.BeginOverlay(GetViewerDeviceScale());
++            DrawMarker(chrome);
++            DrawViewportChrome(chrome);
++            return;
++        }
+         DrawGrid(dc, _displayedCamera);
+ 
+         if (_program is { HasMotion: true })
+@@ -291,13 +305,18 @@ public sealed partial class ToolpathViewer : FrameworkElement
+             DrawEmptyState(dc);
+         }
+ 
++        DrawViewportChrome(dc);
++    }
++
++    private void DrawViewportChrome(DrawingContext dc)
++    {
+         DrawViewCube(dc);
+         if (_gesture == Gesture.ZoomBox && _dragging && _dragStart is { } boxEnd)
+             dc.DrawRectangle(null, ZoomBoxPen, new Rect(_pressPosition, boxEnd));
+         DrawText(dc, $"Work coordinates · {(DisplayInches ? "in" : "mm")}", 12, 16, 13, MutedBrush);
+         if (_program is { HasMotion: true })
+         {
+-            var status = _renderError ?? (_gpuDisplaying && ShowRapids && _rapidRasterFailure is not null && !HasCurrentGpuRapidOverlay
++            var status = _nativeDisplayed ? null : _renderError ?? (_gpuDisplaying && ShowRapids && _rapidRasterFailure is not null && !HasCurrentGpuRapidOverlay
+                 ? "Rapid preview unavailable" : !_gpuDisplaying && GpuFallbackReason is not null
+                 ? "Software preview" : RenderPending ? "Updating preview…" : !_gpuDisplaying && _pathFrame is not null && _program.Segments.Count >= 30_000
+                 ? "Adaptive preview · zoom in for detail" : null);
+@@ -349,6 +368,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
+ 
+     private void RequestPathRender()
+     {
++        if (TryRequestNativeRender()) return;
+         if (TryRequestGpuRender()) return;
+         // Input may arrive much faster than even a coarse frame can finish.
+         // Keep only the desired camera dirty while one interactive frame runs.
+@@ -668,6 +688,11 @@ public sealed partial class ToolpathViewer : FrameworkElement
+         if (_geometryDirty && _gpuFrameScheduled && _gpuDisplaying && _interactiveRender) return;
+         _geometryDirty = true;
+         GeometryVisualInvalidationCount++;
++        if (_nativeHost is { Target: not 0 } && _program is not null && !_renderSuspended)
++        {
++            UpdateScale();
++            TryRequestNativeRender();
++        }
+         InvalidateVisual();
+     }
+ 
+diff --git a/GenmitsuControl.Desktop/ViewerFastDragSmokeTests.cs b/GenmitsuControl.Desktop/ViewerFastDragSmokeTests.cs
+index c611935..3e712aa 100644
+--- a/GenmitsuControl.Desktop/ViewerFastDragSmokeTests.cs
++++ b/GenmitsuControl.Desktop/ViewerFastDragSmokeTests.cs
+@@ -243,7 +243,8 @@ internal static class ViewerFastDragSmokeTests
+                 focusWorkerMilliseconds = focusWorker.Snapshot(), focusQueueMilliseconds = focusQueue.Snapshot(),
+                 releaseSettlementMilliseconds = releaseSettles.Snapshot(), finalSettleMilliseconds = settle.Elapsed.TotalMilliseconds,
+                 finalAngularErrorDegrees = viewer.FastDragPublishedAngularErrorDegrees(),
+-                viewer.UsesGpuRendering, viewer.GpuFallbackReason, viewer.GpuRapidDisplayMode,
++                viewer.UsesGpuRendering, viewer.ActualRenderBackend, viewer.D3D11FailureReason, viewer.PresentedCutCount,
++                viewer.GpuFallbackReason, viewer.GpuRapidDisplayMode,
+                 finalPending = viewer.RenderPending, trace = trace.ToArray() });
+             await Save();
+ 
+diff --git a/scripts/build-viewer-gpu.ps1 b/scripts/build-viewer-gpu.ps1
+index 67ad211..cdbc129 100644
+--- a/scripts/build-viewer-gpu.ps1
++++ b/scripts/build-viewer-gpu.ps1
+@@ -2,15 +2,17 @@
+ param(
+     [Parameter(Mandatory)][string]$SourcePath,
+     [Parameter(Mandatory)][string]$OutputDirectory,
+-    [switch]$RequireToolchain
++    [switch]$RequireToolchain,
++    [switch]$D3D11
+ )
+ $ErrorActionPreference = 'Stop'
+ Set-StrictMode -Version Latest
+ 
+ $source = Get-Item -LiteralPath $SourcePath
+ $output = [IO.Path]::GetFullPath($OutputDirectory)
+-$dll = Join-Path $output 'MillBeam.ViewerGpu.dll'
+-$stamp = Join-Path $output 'MillBeam.ViewerGpu.inputs'
++$moduleName = if ($D3D11) { 'MillBeam.ViewerD3D11' } else { 'MillBeam.ViewerGpu' }
++$dll = Join-Path $output ($moduleName + '.dll')
++$stamp = Join-Path $output ($moduleName + '.inputs')
+ 
+ function Unavailable([string]$Reason) {
+     # A missing toolchain must never make an obsolete binary look like this build's output.
+@@ -60,6 +62,10 @@ foreach ($root in @($sdkRoots | Select-Object -Unique)) {
+             (Join-Path $include 'winrt/wrl/client.h'), (Join-Path $lib 'um/x64/d3d9.lib'),
+             (Join-Path $lib 'um/x64/d3dcompiler.lib'), (Join-Path $lib 'um/x64/user32.lib'),
+             (Join-Path $lib 'ucrt/x64/ucrt.lib'))
++        if ($D3D11) {
++            $requiredFiles += @((Join-Path $include 'um/d3d11.h'), (Join-Path $include 'shared/dxgi1_3.h'),
++                (Join-Path $lib 'um/x64/d3d11.lib'), (Join-Path $lib 'um/x64/dxgi.lib'))
++        }
+         if (@($requiredFiles | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) {
+             $sdk = @{ Include = $include; Lib = $lib; Version = $version.Name }
+             break
+@@ -74,6 +80,11 @@ if ($null -eq $sdk) { Unavailable 'A complete Windows SDK with Direct3D 9 and sh
+ $inputs = @($source.FullName, $source.LastWriteTimeUtc.Ticks, $source.Length,
+     $PSCommandPath, (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc.Ticks,
+     $compiler, (Get-Item -LiteralPath $compiler).LastWriteTimeUtc.Ticks, $sdk.Include, $sdk.Lib) -join "`n"
++if ($D3D11) {
++    $header = Get-Item -LiteralPath ([IO.Path]::ChangeExtension($source.FullName, '.h'))
++    $shader = Get-Item -LiteralPath (Join-Path $source.DirectoryName 'D3D11Shaders.inl')
++    $inputs += "`n" + $header.LastWriteTimeUtc.Ticks + "`n" + $header.Length + "`n" + $shader.LastWriteTimeUtc.Ticks + "`n" + $shader.Length
++}
+ if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $stamp) -and
+     [IO.File]::ReadAllText($stamp) -ceq $inputs) {
+     Write-Host 'MillBeam GPU viewer is up to date.'
+@@ -87,11 +98,12 @@ $arguments = @('/nologo', '/LD', '/O2', '/MT', '/EHsc', '/std:c++17', '/W4', '/D
+     ('/I' + (Join-Path $toolset.FullName 'include')),
+     ('/I' + (Join-Path $sdk.Include 'ucrt')), ('/I' + (Join-Path $sdk.Include 'shared')),
+     ('/I' + (Join-Path $sdk.Include 'um')), ('/I' + (Join-Path $sdk.Include 'winrt')),
+-    ('/Fo' + (Join-Path $output 'ToolpathGpu.obj')), ('/Fe' + $dll), $source.FullName,
++    ('/Fo' + (Join-Path $output ($source.BaseName + '.obj'))), ('/Fe' + $dll), $source.FullName,
+     '/link', '/INCREMENTAL:NO', '/MACHINE:X64',
+     ('/LIBPATH:' + (Join-Path $toolset.FullName 'lib/x64')),
+     ('/LIBPATH:' + (Join-Path $sdk.Lib 'um/x64')), ('/LIBPATH:' + (Join-Path $sdk.Lib 'ucrt/x64')),
+-    ('/IMPLIB:' + (Join-Path $output 'MillBeam.ViewerGpu.lib')), 'd3d9.lib', 'd3dcompiler.lib', 'user32.lib')
++    ('/IMPLIB:' + (Join-Path $output ($moduleName + '.lib'))), 'd3dcompiler.lib', 'user32.lib')
++if ($D3D11) { $arguments += @('d3d11.lib','dxgi.lib') } else { $arguments += 'd3d9.lib' }
+ $originalPath = $env:PATH
+ try {
+     # cl locates its matching linker through PATH; no developer shell or global changes are needed.

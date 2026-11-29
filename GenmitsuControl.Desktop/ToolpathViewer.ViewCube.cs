@@ -26,7 +26,7 @@ public sealed partial class ToolpathViewer
     private bool _cubeAreaHovered;
     private bool _cubeDragging;
     private List<CubeTarget>? _cubeTargets;
-    private (OrbitOrientation Orientation, Rect Bounds, bool Hovered) _cubeTargetsKey;
+    private (CubePose Pose, bool Hovered) _cubeTargetsKey;
     private DrawingGroup? _cubeDrawing;
     private CubeDrawingKey? _cubeDrawingKey;
     private readonly record struct CubeDrawingKey(Vector3D Direction, Vector3D Right, Vector3D Up, Rect Bounds,
@@ -41,26 +41,54 @@ public sealed partial class ToolpathViewer
     private sealed record CubeSurface(string Name, string Kind, Vector3D Normal, Vector3D[] Vertices);
     private sealed record CubeTarget(string Name, string Kind, Point Center, Geometry Geometry, Vector3D Direction);
 
-    private Rect CubeBounds => new(Math.Max(4, ActualWidth - 164), 8, 156, 154);
-    private OrbitOrientation CubeOrientation => _pathCamera.HasValue && _displayedCamera.Scale > 0
-        ? new(Vector3D.CrossProduct(_displayedCamera.Right, _displayedCamera.Up), _displayedCamera.Right, _displayedCamera.Up)
-        : _orbitOrientation;
-    private bool IsCubeFaceOn => Math.Max(Math.Abs(CubeOrientation.Direction.X),
-        Math.Max(Math.Abs(CubeOrientation.Direction.Y), Math.Abs(CubeOrientation.Direction.Z))) > 1 - 1e-8;
+    private static Rect CubeBoundsFor(double width) => new(Math.Max(4, width - 164), 8, 156, 154);
+    private static OrbitOrientation OrientationOf(ToolpathCamera camera) =>
+        new(Vector3D.CrossProduct(camera.Right, camera.Up), camera.Right, camera.Up);
+    private readonly record struct CubePose(OrbitOrientation Orientation, Rect Bounds, double ScaleX, double ScaleY)
+    {
+        internal bool HeadOn => Math.Max(Math.Abs(Orientation.Direction.X),
+            Math.Max(Math.Abs(Orientation.Direction.Y), Math.Abs(Orientation.Direction.Z))) > 1 - 1e-8;
+        internal Point Rotate(Vector3D v) => new(Vector3D.DotProduct(v, Orientation.Right) * ScaleX,
+            -Vector3D.DotProduct(v, Orientation.Up) * ScaleY);
+        internal Point Project(Vector3D v)
+        {
+            var offset = Rotate(v);
+            return new Point(Bounds.X + 76 * ScaleX + 32 * offset.X, Bounds.Y + 87 * ScaleY + 32 * offset.Y);
+        }
+    }
+    private CubePose ReadCubePose(out bool controls)
+    {
+        controls = _cubeAreaHovered;
+        if (_nativeDisplayed && _nativePresenter?.PresentedCubeFrame is { } frame)
+        {
+            // The swap chain may be stretched for an HWND resize before its next frame.
+            var camera = frame.Camera;
+            double sx = ActualWidth / camera.Width, sy = ActualHeight / camera.Height;
+            var rect = CubeBoundsFor(camera.Width);
+            rect.Scale(sx, sy);
+            controls = frame.Cube.AreaHovered;
+            return new(OrientationOf(camera), rect, sx, sy);
+        }
+        var orientation = _pathCamera.HasValue && _displayedCamera.Scale > 0 ? OrientationOf(_displayedCamera) : _orbitOrientation;
+        return new(orientation, CubeBoundsFor(ActualWidth), 1, 1);
+    }
+    private Rect CubeBounds => ReadCubePose(out _).Bounds;
+    private Point ProjectCube(Vector3D v) => ReadCubePose(out _).Project(v);
 
     /// <summary>Visible hit regions, used by the same geometry hit-test as pointer input.</summary>
-    internal IReadOnlyList<ViewCubeTarget> GetViewCubeTargets() => BuildCubeTargets()
+    internal IReadOnlyList<ViewCubeTarget> GetViewCubeTargets() => BuildCubeTargets(ReadCubePose(out var controls), controls)
         .Select(target => new ViewCubeTarget(target.Name, target.Kind, target.Center)).ToArray();
 
     internal bool ActivateViewCube(Point point)
     {
-        var target = HitCube(point);
+        var pose = ReadCubePose(out var controls);
+        var target = HitCube(point, pose, controls);
         if (target is null) return false;
         ResetPointerOrbit();
         if (target.Kind == "Control")
         {
             // A control acts on the pose on which its visible hit target was drawn.
-            _orbitOrientation = CubeOrientation;
+            _orbitOrientation = pose.Orientation;
             ApplyOrbitOrientation();
         }
         switch (target.Name)
@@ -81,21 +109,25 @@ public sealed partial class ToolpathViewer
 
     private bool BeginViewCubeDrag(Point point)
     {
-        UpdateViewCubeHover(point);
-        if (HitCube(point) is null) return false;
+        var pose = ReadCubePose(out var controls);
+        UpdateViewCubeHover(point, pose);
+        if (HitCube(point, pose, controls) is null) return false;
         _cubeDragging = true;
         return true;
     }
 
-    internal void UpdateViewCubeHover(Point point)
+    internal void UpdateViewCubeHover(Point point) => UpdateViewCubeHover(point, ReadCubePose(out _));
+
+    private void UpdateViewCubeHover(Point point, CubePose pose, double? previousOpacity = null)
     {
         // Keep the controls visible while crossing the transparent gaps between
         // the cube and its arrows; blank space still uses normal viewport input.
-        var areaHovered = CubeBounds.Contains(point);
+        var areaHovered = pose.Bounds.Contains(point);
         var wasHovered = _cubeAreaHovered;
         _cubeAreaHovered = areaHovered;
-        var hover = HitCube(point)?.Name;
-        if (_cubeHover == hover && wasHovered == areaHovered) return;
+        var hover = HitCube(point, pose, areaHovered)?.Name;
+        if (_cubeHover == hover && wasHovered == areaHovered &&
+            (!previousOpacity.HasValue || previousOpacity.Value == ViewCubeOpacity)) return;
         _cubeHover = hover;
         ToolTip = hover switch
         {
@@ -109,11 +141,13 @@ public sealed partial class ToolpathViewer
             null => ViewportHelp,
             _ => $"{hover.Replace('-', ' ')} view · Click to align, drag to orbit"
         };
-        InvalidateVisual();
+        // Hover can change while the first frame is still uploading.
+        if (_nativeActive && _nativePublication?.NativeCube != false) InvalidateGeometry();
+        else InvalidateVisual();
     }
 
-    private CubeTarget? HitCube(Point point) => CubeBounds.Contains(point)
-        ? BuildCubeTargets().LastOrDefault(target => target.Geometry.FillContains(point)) : null;
+    private CubeTarget? HitCube(Point point, CubePose pose, bool controls) => pose.Bounds.Contains(point)
+        ? BuildCubeTargets(pose, controls).LastOrDefault(target => target.Geometry.FillContains(point)) : null;
 
     private static Vector3D ViewDirection(string view)
     {
@@ -236,9 +270,9 @@ public sealed partial class ToolpathViewer
         return value;
     }
 
-    private List<CubeTarget> BuildCubeTargets()
+    private List<CubeTarget> BuildCubeTargets(CubePose pose, bool controls)
     {
-        var key = (CubeOrientation, CubeBounds, _cubeAreaHovered);
+        var key = (pose, controls);
         if (_cubeTargets != null && _cubeTargetsKey == key) return _cubeTargets;
         var targets = new List<CubeTarget>(33);
         var regions = new Dictionary<string, (string Kind, Vector3D Direction, GeometryGroup Geometry, Point Center, double Area)>();
@@ -247,7 +281,7 @@ public sealed partial class ToolpathViewer
         double[] divisions = { -1, -0.68, 0.68, 1 };
         foreach (var face in CubeFaces)
         {
-            if (Vector3D.DotProduct(face.Normal, CubeOrientation.Direction) <= 0.00001) continue;
+            if (Vector3D.DotProduct(face.Normal, pose.Orientation.Direction) <= 0.00001) continue;
             var uAxis = (face.Vertices[1] - face.Vertices[0]) / 2;
             var vAxis = (face.Vertices[3] - face.Vertices[0]) / 2;
             for (int u = 0; u < 3; u++)
@@ -258,10 +292,10 @@ public sealed partial class ToolpathViewer
                 var kind = u == 1 && v == 1 ? "Face" : u == 1 || v == 1 ? "Edge" : "Corner";
                 var points = new[]
                 {
-                    ProjectCube(face.Normal + uAxis * divisions[u] + vAxis * divisions[v]),
-                    ProjectCube(face.Normal + uAxis * divisions[u + 1] + vAxis * divisions[v]),
-                    ProjectCube(face.Normal + uAxis * divisions[u + 1] + vAxis * divisions[v + 1]),
-                    ProjectCube(face.Normal + uAxis * divisions[u] + vAxis * divisions[v + 1])
+                    pose.Project(face.Normal + uAxis * divisions[u] + vAxis * divisions[v]),
+                    pose.Project(face.Normal + uAxis * divisions[u + 1] + vAxis * divisions[v]),
+                    pose.Project(face.Normal + uAxis * divisions[u + 1] + vAxis * divisions[v + 1]),
+                    pose.Project(face.Normal + uAxis * divisions[u] + vAxis * divisions[v + 1])
                 };
                 var centroid = new Point(points.Average(p => p.X), points.Average(p => p.Y));
                 var area = Math.Abs(Vector.CrossProduct(points[1] - points[0], points[3] - points[0]));
@@ -277,62 +311,64 @@ public sealed partial class ToolpathViewer
             region.Geometry.Freeze();
             targets.Add(new CubeTarget(name, region.Kind, region.Center, region.Geometry, region.Direction));
         }
-        targets.AddRange(CubeControls());
+        targets.AddRange(CubeControls(pose, controls));
         _cubeTargetsKey = key;
         return _cubeTargets = targets;
     }
 
-    private IEnumerable<CubeTarget> CubeControls()
+    private static readonly (string Name, Rect Bounds)[] CubeButtons =
+    [
+        ("HOME", new(10, 7, 26, 26)), ("ROTATE-LEFT", new(96, 6, 34, 28)),
+        ("ROTATE-RIGHT", new(126, 28, 28, 36)), ("VIEW-LEFT", new(20, 74, 22, 26)),
+        ("VIEW-RIGHT", new(110, 74, 22, 26)), ("VIEW-UP", new(63, 33, 26, 18)),
+        ("VIEW-DOWN", new(63, 123, 26, 20))
+    ];
+
+    private static IEnumerable<CubeTarget> CubeControls(CubePose pose, bool controls)
     {
-        if (!_cubeAreaHovered) yield break;
-        var bounds = CubeBounds;
-        CubeTarget Button(string name, double x, double y, double width = 26, double height = 26)
+        if (!controls) yield break;
+        var bounds = pose.Bounds;
+        for (int index = 0; index < (pose.HeadOn ? CubeButtons.Length : 1); index++)
         {
-            var rect = new Rect(bounds.X + x, bounds.Y + y, width, height);
-            return new CubeTarget(name, "Control", new Point(rect.X + width / 2, rect.Y + height / 2),
+            var (name, rect) = CubeButtons[index];
+            rect.Scale(pose.ScaleX, pose.ScaleY);
+            rect.Offset(bounds.X, bounds.Y);
+            yield return new CubeTarget(name, "Control", new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2),
                 new RectangleGeometry(rect, 5, 5), new Vector3D());
-        }
-        yield return Button("HOME", 10, 7);
-        // Head-on faces expose two curved rotation arrows around the upper-right
-        // corner. Angled views and an inactive cube show no rotation controls.
-        if (IsCubeFaceOn)
-        {
-            yield return Button("ROTATE-LEFT", 96, 6, 34, 28);
-            yield return Button("ROTATE-RIGHT", 126, 28, 28, 36);
-            yield return Button("VIEW-LEFT", 20, 74, 22, 26);
-            yield return Button("VIEW-RIGHT", 110, 74, 22, 26);
-            yield return Button("VIEW-UP", 63, 33, 26, 18);
-            yield return Button("VIEW-DOWN", 63, 123, 26, 20);
         }
     }
 
-    private void DrawViewCube(DrawingContext dc)
+    private void DrawViewCube(DrawingContext dc) => dc.DrawDrawing(GetCubeDrawing());
+
+    private DrawingGroup GetCubeDrawing()
     {
-        var key = new CubeDrawingKey(CubeOrientation.Direction, CubeOrientation.Right, CubeOrientation.Up, CubeBounds,
+        var pose = ReadCubePose(out _);
+        var key = new CubeDrawingKey(pose.Orientation.Direction, pose.Orientation.Right, pose.Orientation.Up, pose.Bounds,
             _cubeHover, _cubeAreaHovered, _cubeDragging, VisualTreeHelper.GetDpi(this).PixelsPerDip, CultureInfo.CurrentCulture);
         if (_cubeDrawingKey != key || _cubeDrawing is null)
         {
             var drawing = new DrawingGroup();
-            using (var context = drawing.Open()) DrawViewCubeContents(context);
+            using (var context = drawing.Open()) DrawViewCubeContents(context, pose);
             drawing.Freeze();
             // Keep one exact orientation, including its labels and controls. Pan,
             // zoom and marker updates can reuse it without rebuilding hit regions.
             _cubeDrawing = drawing;
             _cubeDrawingKey = key;
         }
-        dc.DrawDrawing(_cubeDrawing);
+        return _cubeDrawing;
     }
 
-    private void DrawViewCubeContents(DrawingContext dc)
+    private void DrawViewCubeContents(DrawingContext dc) => DrawViewCubeContents(dc, ReadCubePose(out _));
+    private void DrawViewCubeContents(DrawingContext dc, CubePose pose)
     {
         dc.PushOpacity(ViewCubeOpacity);
-        var orientation = CubeOrientation;
+        var orientation = pose.Orientation;
         var visible = new List<(CubeSurface Face, StreamGeometry Outline, double Facing)>(3);
         foreach (var face in CubeFaces)
         {
             double facing = Vector3D.DotProduct(face.Normal, orientation.Direction);
             if (facing <= .00001) continue;
-            var outline = Polygon(face.Vertices.Select(ProjectCube).ToArray());
+            var outline = Polygon(face.Vertices.Select(pose.Project).ToArray());
             var fill = face.Normal.Z > 0 ? CubeTopBrush : face.Normal.X != 0 ? CubeSideBrush : CubeFrontBrush;
             dc.DrawGeometry(fill, CubeEdgePen, outline);
             visible.Add((face, outline, facing));
@@ -341,31 +377,20 @@ public sealed partial class ToolpathViewer
         // Hit tiles are needed only by picking and by the active highlight.
         if (_cubeHover is not null && _cubeAreaHovered)
         {
-            var highlighted = BuildCubeTargets().Find(target => target.Name == _cubeHover && target.Kind != "Control");
+            var highlighted = BuildCubeTargets(pose, true).Find(target => target.Name == _cubeHover && target.Kind != "Control");
             if (highlighted is not null) dc.DrawGeometry(CubeHoverBrush, null, highlighted.Geometry);
         }
         if (_cubeAreaHovered)
-            foreach (var control in CubeControls()) DrawCubeControl(dc, control);
+            foreach (var control in CubeControls(pose, true)) DrawCubeControl(dc, control.Name, control.Center, _cubeHover);
         foreach (var (face, outline, facing) in visible)
         {
             dc.DrawGeometry(null, CubeEdgePen, outline);
-            if (facing > .18) DrawCubeLabel(dc, face.Name, ProjectCube(face.Normal));
+            if (facing > .18) DrawCubeLabel(dc, face.Name, pose.Project(face.Normal), pose);
         }
         dc.Pop();
     }
 
-    private Point RotateCube(Vector3D vector) => new(Vector3D.DotProduct(vector, CubeOrientation.Right),
-        -Vector3D.DotProduct(vector, CubeOrientation.Up));
-
-    private Point ProjectCube(Vector3D vertex)
-    {
-        var p = RotateCube(vertex);
-        return new Point(CubeBounds.X + 76 + p.X * 32, CubeBounds.Y + 87 + p.Y * 32);
-    }
-
-    private void DrawCubeLabel(DrawingContext dc, string name, Point center)
-    {
-        var (right, up) = name switch
+    private static (Vector3D Right, Vector3D Up) CubeLabelAxes(string name) => name switch
         {
             "TOP" => (new Vector3D(1, 0, 0), new Vector3D(0, 1, 0)),
             "BOTTOM" => (new Vector3D(1, 0, 0), new Vector3D(0, -1, 0)),
@@ -374,8 +399,11 @@ public sealed partial class ToolpathViewer
             "RIGHT" => (new Vector3D(0, 1, 0), new Vector3D(0, 0, 1)),
             _ => (new Vector3D(0, -1, 0), new Vector3D(0, 0, 1))
         };
-        var x = RotateCube(right);
-        var y = RotateCube(-up);
+    private void DrawCubeLabel(DrawingContext dc, string name, Point center, CubePose pose)
+    {
+        var (right, up) = CubeLabelAxes(name);
+        var x = pose.Rotate(right);
+        var y = pose.Rotate(-up);
         var label = MeasureText(name, 13, InkBrush, FontWeights.SemiBold, centered: true);
         dc.PushTransform(new MatrixTransform(new Matrix(x.X, x.Y, y.X, y.Y, center.X, center.Y)));
         dc.DrawDrawing(label.Drawing);
@@ -394,20 +422,19 @@ public sealed partial class ToolpathViewer
         return geometry;
     }
 
-    private void DrawCubeControl(DrawingContext dc, CubeTarget target)
+    private static void DrawCubeControl(DrawingContext dc, string name, Point c, string? hover)
     {
-        var c = target.Center;
-        var iconBrush = target.Name == _cubeHover ? CubeActiveIconBrush : InkBrush;
-        if (target.Name == "HOME")
+        var iconBrush = name == hover ? CubeActiveIconBrush : InkBrush;
+        if (name == "HOME")
         {
             dc.DrawGeometry(iconBrush, null, Polygon(new Point(c.X - 9, c.Y - 1), new Point(c.X, c.Y - 9),
                 new Point(c.X + 9, c.Y - 1), new Point(c.X + 6, c.Y - 1), new Point(c.X + 6, c.Y + 7),
                 new Point(c.X + 2, c.Y + 7), new Point(c.X + 2, c.Y + 2), new Point(c.X - 2, c.Y + 2),
                 new Point(c.X - 2, c.Y + 7), new Point(c.X - 6, c.Y + 7), new Point(c.X - 6, c.Y - 1)));
         }
-        else if (target.Name.StartsWith("ROTATE", StringComparison.Ordinal))
+        else if (name.StartsWith("ROTATE", StringComparison.Ordinal))
         {
-            var clockwise = target.Name == "ROTATE-RIGHT";
+            var clockwise = name == "ROTATE-RIGHT";
             var geometry = new StreamGeometry();
             using (var context = geometry.Open())
             {
@@ -432,13 +459,13 @@ public sealed partial class ToolpathViewer
         }
         else
         {
-            var direction = target.Name switch
+            var direction = name switch
             {
                 "VIEW-LEFT" => new Vector(-1, 0), "VIEW-RIGHT" => new Vector(1, 0),
                 "VIEW-UP" => new Vector(0, -1), _ => new Vector(0, 1)
             };
             var perpendicular = new Vector(-direction.Y, direction.X);
-            dc.DrawGeometry(target.Name == _cubeHover ? CubeActiveIconBrush : MutedBrush, null, Polygon(c + direction * 5, c - direction * 3 + perpendicular * 5,
+            dc.DrawGeometry(name == hover ? CubeActiveIconBrush : MutedBrush, null, Polygon(c + direction * 5, c - direction * 3 + perpendicular * 5,
                 c - direction * 3 - perpendicular * 5));
         }
     }

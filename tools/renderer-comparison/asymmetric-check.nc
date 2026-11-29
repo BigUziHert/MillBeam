@@ -1,0 +1,22 @@
+(Offline renderer comparison: asymmetric open contours, a sloped cut and linked rapid moves.)
+G21 G17 G90 G94
+G0 X6 Y5 Z5
+G1 Z0 F250
+G1 X39 Y5 F750
+G1 X39 Y14
+G1 X18 Y14 Z-2
+G1 X18 Y31 Z-3
+G1 X6 Y31
+G1 X6 Y5 Z0
+G0 Z5
+G0 X50 Y11
+G1 Z-1 F250
+G1 X76 Y26 Z-5 F750
+G1 X63 Y32 Z-1
+G0 Z5
+G0 X30 Y43
+G1 Z0 F250
+G2 X50 Y43 I10 J0 F750
+G1 X55 Y38
+G0 Z5
+M30

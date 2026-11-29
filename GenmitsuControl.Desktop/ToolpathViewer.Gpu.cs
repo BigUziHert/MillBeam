@@ -34,7 +34,7 @@ public sealed partial class ToolpathViewer
         internal bool Ready { get; set; }
         internal Task Completion { get; set; } = Task.CompletedTask;
     }
-    internal bool UsesGpuRendering => _gpuDisplaying;
+    internal bool UsesGpuRendering => _nativeDisplayed || _gpuDisplaying;
     internal double GpuRenderMilliseconds => _gpuRenderer?.GpuMilliseconds ?? -1;
     internal string? GpuFallbackReason { get; private set; }
     // Offline A/B harness only; set before loading a program so retained layers agree.
@@ -60,6 +60,7 @@ public sealed partial class ToolpathViewer
 
     private void OnRapidVisibilityChanged()
     {
+        if (_nativeActive) { InvalidateGeometry(); return; }
         if (!ShowRapids)
         {
             if (_gpuRapidOverlayDisplayed && _gpuRapidRenderer is { UsesCutSurface: true }) InvalidateGeometry();
@@ -80,6 +81,7 @@ public sealed partial class ToolpathViewer
 
     private void ResetGpuRenderer()
     {
+        StopNativePresenter();
         InvalidateGpuRapidFrame();
         // A cancelled preparation owns its old buffers until it exits. A new program
         // gets a new layer, and the completion cannot publish into the replacement.
@@ -206,7 +208,7 @@ public sealed partial class ToolpathViewer
 
     private bool TryRequestGpuRender()
     {
-        if (ForceCpuRendering || _gpuUnavailable || _program is not { HasMotion: true } program
+        if (ForceCpuRendering || _requestedDriver == "Software" || _gpuUnavailable || _program is not { HasMotion: true } program
             || ActualWidth < 1 || ActualHeight < 1)
         {
             InvalidateGpuRapidFrame();
@@ -423,6 +425,7 @@ public sealed partial class ToolpathViewer
                 GpuFallbackReason = depthError;
                 _gpuDisplaying = false;
                 InvalidateGpuRapidFrame();
+                NotifyGraphicsBackend();
                 CompleteGpuFrameWait();
                 return false;
             }
@@ -440,6 +443,7 @@ public sealed partial class ToolpathViewer
             ResetGpuRapidOverlay();
             _gpuRenderer.Dispose(); _gpuRenderer = null; _gpuRapids = null;
             _gpuFullRapidCache = _gpuReducedRapidCache = null;
+            NotifyGraphicsBackend();
             CompleteGpuFrameWait();
             if (retryDevice) return TryRequestGpuRender();
             return false;
@@ -497,6 +501,7 @@ public sealed partial class ToolpathViewer
         PublishedRenderVersion = rapidWork?.Version ?? ++RequestedRenderVersion;
         PublishedViewVersion = rapidWork?.ViewVersion ?? DesiredViewVersion;
         _renderTask = Task.CompletedTask;
+        NotifyGraphicsBackend();
         CompleteGpuFrameWait(_interactiveRender && !UseLegacyInteractionScheduling);
         if (_geometryDirty) ScheduleGpuFrame();
         InvalidateVisual();

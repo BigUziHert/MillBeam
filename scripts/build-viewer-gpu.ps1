@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$SourcePath,
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateSet("D3D9", "D3D11", "D3D12", "OpenGL")][string]$Backend = "D3D9",
     [switch]$RequireToolchain
 )
 $ErrorActionPreference = 'Stop'
@@ -9,8 +10,15 @@ Set-StrictMode -Version Latest
 
 $source = Get-Item -LiteralPath $SourcePath
 $output = [IO.Path]::GetFullPath($OutputDirectory)
-$dll = Join-Path $output 'MillBeam.ViewerGpu.dll'
-$stamp = Join-Path $output 'MillBeam.ViewerGpu.inputs'
+$module = if ($Backend -eq 'D3D9') { 'MillBeam.ViewerGpu' } else { 'MillBeam.Viewer' + $Backend }
+$dll = Join-Path $output ($module + '.dll')
+$stamp = Join-Path $output ($module + '.inputs')
+$libraries = switch ($Backend) {
+    'D3D9' { 'd3d9.lib'; 'd3dcompiler.lib' }
+    'D3D11' { 'd3d11.lib'; 'dxgi.lib'; 'd3dcompiler.lib' }
+    'D3D12' { 'd3d12.lib'; 'dxgi.lib'; 'd3dcompiler.lib' }
+    'OpenGL' { 'opengl32.lib'; 'gdi32.lib' }
+}
 
 function Unavailable([string]$Reason) {
     # A missing toolchain must never make an obsolete binary look like this build's output.
@@ -60,6 +68,7 @@ foreach ($root in @($sdkRoots | Select-Object -Unique)) {
             (Join-Path $include 'winrt/wrl/client.h'), (Join-Path $lib 'um/x64/d3d9.lib'),
             (Join-Path $lib 'um/x64/d3dcompiler.lib'), (Join-Path $lib 'um/x64/user32.lib'),
             (Join-Path $lib 'ucrt/x64/ucrt.lib'))
+        $requiredFiles += @($libraries | ForEach-Object { Join-Path $lib ('um/x64/' + $_) })
         if (@($requiredFiles | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) {
             $sdk = @{ Include = $include; Lib = $lib; Version = $version.Name }
             break
@@ -74,9 +83,17 @@ if ($null -eq $sdk) { Unavailable 'A complete Windows SDK with Direct3D 9 and sh
 $inputs = @($source.FullName, $source.LastWriteTimeUtc.Ticks, $source.Length,
     $PSCommandPath, (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc.Ticks,
     $compiler, (Get-Item -LiteralPath $compiler).LastWriteTimeUtc.Ticks, $sdk.Include, $sdk.Lib) -join "`n"
+if ($Backend -ne 'D3D9') {
+    # These backends share projection code and shader source.
+    $dependencies = Get-ChildItem -LiteralPath $source.DirectoryName -File |
+        Where-Object { $_.Extension -in '.h', '.inl' } | Sort-Object Name
+    foreach ($file in $dependencies) {
+        $inputs += "`n" + $file.Name + "`n" + $file.LastWriteTimeUtc.Ticks + "`n" + $file.Length
+    }
+}
 if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $stamp) -and
     [IO.File]::ReadAllText($stamp) -ceq $inputs) {
-    Write-Host 'MillBeam GPU viewer is up to date.'
+    Write-Host "$Backend viewer is up to date."
     exit 0
 }
 New-Item -ItemType Directory -Path $output -Force | Out-Null
@@ -87,11 +104,11 @@ $arguments = @('/nologo', '/LD', '/O2', '/MT', '/EHsc', '/std:c++17', '/W4', '/D
     ('/I' + (Join-Path $toolset.FullName 'include')),
     ('/I' + (Join-Path $sdk.Include 'ucrt')), ('/I' + (Join-Path $sdk.Include 'shared')),
     ('/I' + (Join-Path $sdk.Include 'um')), ('/I' + (Join-Path $sdk.Include 'winrt')),
-    ('/Fo' + (Join-Path $output 'ToolpathGpu.obj')), ('/Fe' + $dll), $source.FullName,
+    ('/Fo' + (Join-Path $output ($source.BaseName + '.obj'))), ('/Fe' + $dll), $source.FullName,
     '/link', '/INCREMENTAL:NO', '/MACHINE:X64',
     ('/LIBPATH:' + (Join-Path $toolset.FullName 'lib/x64')),
     ('/LIBPATH:' + (Join-Path $sdk.Lib 'um/x64')), ('/LIBPATH:' + (Join-Path $sdk.Lib 'ucrt/x64')),
-    ('/IMPLIB:' + (Join-Path $output 'MillBeam.ViewerGpu.lib')), 'd3d9.lib', 'd3dcompiler.lib', 'user32.lib')
+    ('/IMPLIB:' + (Join-Path $output ($module + '.lib'))), 'user32.lib') + $libraries
 $originalPath = $env:PATH
 try {
     # cl locates its matching linker through PATH; no developer shell or global changes are needed.

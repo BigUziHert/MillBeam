@@ -31,7 +31,8 @@ public partial class MainWindow : Window
     private const int MaximumPendingLogLines = 2048;
     private const int MaximumPendingLogCharacters = 256_000;
     private int _pendingLogCharacters, _pendingStateRefresh;
-    private long _lastStateRenderTimestamp;
+    private long? _lastConnectedStateRender;
+    private readonly Dictionary<string, SolidColorBrush> _stateBrushes = new(StringComparer.Ordinal);
     private long _controllerLogEnqueuedCount, _controllerLogDroppedCount, _stateNotificationCount;
     private int _unreportedDroppedLogs;
     private bool _consoleNeedsRebuild;
@@ -56,9 +57,16 @@ public partial class MainWindow : Window
     private string? _lastLoggedAttention;
     private const string SimulatorPort = "Simulator — No Machine Connected";
 
-    public MainWindow()
+    private readonly string _settingsPath;
+    private SettingsWindow? _settingsWindow;
+
+    public MainWindow() : this(GraphicsPreferences.SettingsPath) { }
+
+    internal MainWindow(string settingsPath)
     {
+        _settingsPath = settingsPath;
         InitializeComponent();
+        JobViewer.RequestedGraphicsDriver = GraphicsPreferences.Load(settingsPath);
         InitializeJobWorkspace();
         ConsoleExpander.Expanded += (_, _) => FlushConsoleOutput();
         foreach (var picker in UnitInputs)
@@ -71,15 +79,22 @@ public partial class MainWindow : Window
         // Serial traffic never posts one dispatcher operation per response. Input and
         // Stop stay ahead of this bounded, background-priority presentation work.
         _uiTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
-        _uiTimer.Tick += (_, _) =>
-        {
-            FlushPendingControllerLogs();
-            if (Volatile.Read(ref _pendingStateRefresh) != 0
-                || Stopwatch.GetElapsedTime(_lastStateRenderTimestamp) >= TimeSpan.FromMilliseconds(250))
-                RenderState();
-            else FlushConsoleOutput();
-        };
+        _uiTimer.Tick += RefreshControllerUi;
         _uiTimer.Start();
+    }
+
+    private void RefreshControllerUi(object? sender, EventArgs e)
+    {
+        // With a live connection the staleness indicator and job clock can change
+        // between reports. Offline import, units and preview controls update on change.
+        if (Volatile.Read(ref _pendingStateRefresh) != 0
+            || (_lastConnectedStateRender is long last && Stopwatch.GetElapsedTime(last) >= TimeSpan.FromMilliseconds(250)))
+        {
+            RenderState();
+            return;
+        }
+        FlushPendingControllerLogs();
+        FlushConsoleOutput();
     }
 
     private void Viewport_SizeChanged(object sender, SizeChangedEventArgs e) => FitLayout();
@@ -111,6 +126,20 @@ public partial class MainWindow : Window
         }
         RootLayout.Width = availableWidth / scale;
         RootLayout.Height = availableHeight / scale;
+    }
+
+    private void AppSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (_settingsWindow is { } open)
+        {
+            if (open.WindowState == WindowState.Minimized) open.WindowState = WindowState.Normal;
+            open.Activate();
+            return;
+        }
+        var settings = new SettingsWindow(JobViewer, _settingsPath) { Owner = this };
+        _settingsWindow = settings;
+        settings.Closed += (_, _) => _settingsWindow = null;
+        settings.Show();
     }
 
     private void RefreshPorts()
@@ -477,11 +506,11 @@ public partial class MainWindow : Window
     private void RenderState()
     {
         Interlocked.Exchange(ref _pendingStateRefresh, 0);
-        _lastStateRenderTimestamp = Stopwatch.GetTimestamp();
         UiStateRenderCount++;
         FlushPendingControllerLogs();
         var s = _controller?.Snapshot;
         bool connected = s?.Connected == true;
+        _lastConnectedStateRender = connected ? Stopwatch.GetTimestamp() : null;
         bool busy = _uiBusy || s?.Busy == true;
         UpdatesButton.IsEnabled = !connected && !busy && !_closing;
         bool canMutate = connected && !busy && s!.CanMutate;
@@ -575,14 +604,20 @@ public partial class MainWindow : Window
         WorkHeader.Text = connected ? $"Work {s!.ActiveCoordinateSystem} ({UnitSymbol})" : $"Work ({UnitSymbol})";
         var offset = connected ? s!.G54Offset : null;
         G54X.Text = Coord(offset?.X); G54Y.Text = Coord(offset?.Y); G54Z.Text = Coord(offset?.Z);
-        RenderJobState();
-        FitLayout();
+        RenderJobState(s);
         FlushConsoleOutput();
     }
 
     private string Coord(double? value) => value is { } millimeters
         ? (millimeters / (_displayInches ? 25.4 : 1)).ToString(_displayInches ? "0.0000" : "0.000", CultureInfo.CurrentCulture) : "—";
-    private static SolidColorBrush Brush(string hex) => (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!;
+    private SolidColorBrush Brush(string hex)
+    {
+        if (_stateBrushes.TryGetValue(hex, out var brush)) return brush;
+        brush = (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!;
+        brush.Freeze();
+        _stateBrushes.Add(hex, brush);
+        return brush;
+    }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
     {

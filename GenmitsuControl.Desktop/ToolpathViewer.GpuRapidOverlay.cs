@@ -18,6 +18,7 @@ public sealed partial class ToolpathViewer
     private bool HasCurrentGpuRapidOverlay => _gpuRapidOverlayDisplayed && (_gpuRapidRenderer is { HasFrame: true } or { UsesCutSurface: true })
         && _gpuRapidOverlayCamera is { } rapid && _pathCamera is { } path && SameProjection(rapid, path);
     internal string GpuRapidDisplayMode => !ShowRapids ? "Hidden"
+        : _nativeDisplayed ? _nativePublication?.Rapids > 0 ? NativeDriver + "Retained" : "Hidden"
         : _gpuDisplaying && HasCurrentGpuRapidOverlay ? "GpuInteractive"
         : _gpuDisplaying && HasCurrentGpuRapidLayer ? _gpuRapidFullResolution ? "CpuFull" : "CpuReduced"
         : !_gpuDisplaying && _pathFrame is { } frame ? frame.Interactive ? "CpuReduced" : "CpuFull" : "Hidden";

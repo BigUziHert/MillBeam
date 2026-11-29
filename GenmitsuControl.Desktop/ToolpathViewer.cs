@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
@@ -35,7 +36,11 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     public static readonly DependencyProperty DisplayInchesProperty = DependencyProperty.Register(
         nameof(DisplayInches), typeof(bool), typeof(ToolpathViewer),
-        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender, (sender, _) =>
+        {
+            var viewer = (ToolpathViewer)sender;
+            if (viewer.NativeRequested) viewer.InvalidateGeometry();
+        }));
 
     public bool ShowRapids
     {
@@ -93,6 +98,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
     private CancellationTokenSource? _viewRenderCancellation;
     private Task _renderTask = Task.CompletedTask;
     private readonly DispatcherTimer _detailTimer;
+    private static readonly TimeSpan DetailDelay = TimeSpan.FromMilliseconds(350);
+    private long _lastUncapturedInput;
     private bool _interactiveRender;
     private bool _wheelZoomInteractive;
     private bool _renderSuspended;
@@ -105,11 +112,13 @@ public sealed partial class ToolpathViewer : FrameworkElement
     internal long PublishedRenderVersion { get; private set; }
     internal long DesiredViewVersion { get; private set; }
     internal long PublishedViewVersion { get; private set; }
-    internal int RenderedSegmentCount => _gpuDisplaying && _gpuRenderer is { } renderer
+    internal int RenderedSegmentCount => _nativeDisplayed && _nativePublication is { } native ? native.Cuts + native.Rapids
+        : _gpuDisplaying && _gpuRenderer is { } renderer
         ? renderer.PublishedCutCount + (ShowRapids ? renderer.Rapids.Length : 0) : _pathFrame?.Segments ?? 0;
-    internal double RenderMilliseconds => _gpuDisplaying ? _gpuMilliseconds : _pathFrame?.Milliseconds ?? 0;
+    internal double RenderMilliseconds => _nativeDisplayed ? _nativePublication?.DrawAndPresentMilliseconds ?? 0
+        : _gpuDisplaying ? _gpuMilliseconds : _pathFrame?.Milliseconds ?? 0;
     internal double RenderPixelError => _gpuDisplaying ? _gpuPixelError : _pathFrame?.PixelError ?? 0;
-    internal bool RenderIsInteractive => _gpuDisplaying ? _interactiveRender : _pathFrame?.Interactive ?? false;
+    internal bool RenderIsInteractive => UsesGpuRendering ? _interactiveRender : _pathFrame?.Interactive ?? false;
     internal double ZoomFactor => _zoom;
     // Offline comparison switch: keep the old compositor/focus policy available
     // in the same binary so fast-drag measurements compare identical geometry.
@@ -127,10 +136,16 @@ public sealed partial class ToolpathViewer : FrameworkElement
         MinWidth = 120;
         MinHeight = 150;
         ToolTip = ViewportHelp;
-        _detailTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromMilliseconds(160) };
+        _detailTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = DetailDelay };
         _detailTimer.Tick += (_, _) =>
         {
-            if (IsMouseCaptured) return;
+            if (IsMouseCaptured) { _detailTimer.Stop(); return; }
+            var remaining = DetailDelay - Stopwatch.GetElapsedTime(_lastUncapturedInput);
+            if (remaining > TimeSpan.Zero)
+            {
+                _detailTimer.Interval = remaining;
+                return;
+            }
             EndInteractiveRender();
         };
         Unloaded += (_, _) =>
@@ -147,6 +162,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _focusWorker?.Dispose();
             _focusWorker = null;
             ResetGpuRenderer();
+            NotifyGraphicsBackend();
         };
         Loaded += (_, _) =>
         {
@@ -162,7 +178,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     protected override void OnToolTipOpening(System.Windows.Controls.ToolTipEventArgs e)
     {
-        string? detail = _rapidRasterFailure ?? (!_gpuDisplaying ? GpuFallbackReason : null);
+        string? detail = GraphicsFallbackReason ?? _rapidRasterFailure;
         ToolTip = detail is null ? ViewportHelp : $"{ViewportHelp}{Environment.NewLine}{detail}";
         base.OnToolTipOpening(e);
     }
@@ -189,6 +205,8 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _interactiveRender = false;
         _detailTimer.Stop();
         _program = program;
+        _viewFallback = null;
+        NotifyGraphicsBackend();
         _toolPosition = null;
         _previewPosition = null;
         SetProgress(0);
@@ -216,16 +234,12 @@ public sealed partial class ToolpathViewer : FrameworkElement
     /// <summary>Places the preview marker on the estimated timeline, including feed rates and dwells.</summary>
     public void SetProgress(double fraction)
     {
-        if (_program is null || _program.Segments.Count == 0)
-        {
-            _previewPosition = null;
-            InvalidateVisual();
-            return;
-        }
-
         fraction = double.IsFinite(fraction) ? Math.Clamp(fraction, 0, 1) : 0;
-        _previewPosition = _previewTimeline!.GetPreviewPosition(TimeSpan.FromSeconds(_previewTimeline.EstimatedDuration.TotalSeconds * fraction));
-        InvalidateVisual();
+        AxisPosition? position = _previewTimeline is { HasMotion: true } timeline
+            ? timeline.GetPreviewPosition(TimeSpan.FromSeconds(timeline.EstimatedDuration.TotalSeconds * fraction)) : null;
+        if (Equals(_previewPosition, position)) return;
+        _previewPosition = position;
+        if (_toolPosition is null) InvalidateVisual();
     }
 
     /// <summary>Pass a current work-coordinate position, or null to show the preview marker.</summary>
@@ -259,9 +273,15 @@ public sealed partial class ToolpathViewer : FrameworkElement
         dc.DrawRectangle(BackgroundBrush, null, new Rect(RenderSize));
         UpdateScale();
         if (_geometryDirty && !_renderSuspended) RequestPathRender();
+        NotifyGraphicsBackend();
         // Present one camera snapshot for the whole scene. A cached path may lag
         // the desired camera during interaction, but its grid and markers must not.
-        _displayedCamera = (_gpuDisplaying || _pathFrame is not null) && _pathCamera is { } camera ? camera : CurrentCamera();
+        _displayedCamera = (UsesGpuRendering || _pathFrame is not null) && _pathCamera is { } camera ? camera : CurrentCamera();
+        if (_nativeDisplayed && _nativeHost is not null)
+        {
+            UpdateNativeOverlay(_nativeHost);
+            return;
+        }
         DrawGrid(dc, _displayedCamera);
 
         if (_program is { HasMotion: true })
@@ -291,13 +311,23 @@ public sealed partial class ToolpathViewer : FrameworkElement
             DrawEmptyState(dc);
         }
 
+        DrawViewportChrome(dc);
+    }
+
+    private void DrawViewportChrome(DrawingContext dc)
+    {
         DrawViewCube(dc);
+        DrawViewportAnnotations(dc);
+    }
+
+    private void DrawViewportAnnotations(DrawingContext dc)
+    {
         if (_gesture == Gesture.ZoomBox && _dragging && _dragStart is { } boxEnd)
             dc.DrawRectangle(null, ZoomBoxPen, new Rect(_pressPosition, boxEnd));
         DrawText(dc, $"Work coordinates · {(DisplayInches ? "in" : "mm")}", 12, 16, 13, MutedBrush);
         if (_program is { HasMotion: true })
         {
-            var status = _renderError ?? (_gpuDisplaying && ShowRapids && _rapidRasterFailure is not null && !HasCurrentGpuRapidOverlay
+            var status = _nativeDisplayed ? null : _renderError ?? (_gpuDisplaying && ShowRapids && _rapidRasterFailure is not null && !HasCurrentGpuRapidOverlay
                 ? "Rapid preview unavailable" : !_gpuDisplaying && GpuFallbackReason is not null
                 ? "Software preview" : RenderPending ? "Updating preview…" : !_gpuDisplaying && _pathFrame is not null && _program.Segments.Count >= 30_000
                 ? "Adaptive preview · zoom in for detail" : null);
@@ -349,6 +379,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
 
     private void RequestPathRender()
     {
+        if (TryRequestNativeRender()) return;
         if (TryRequestGpuRender()) return;
         // Input may arrive much faster than even a coarse frame can finish.
         // Keep only the desired camera dirty while one interactive frame runs.
@@ -368,6 +399,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
             PublishedViewVersion = viewVersion;
             _renderAwaiting = false;
             _renderTask = Task.CompletedTask;
+            NotifyGraphicsBackend();
             return;
         }
         _renderWorker ??= new ToolpathRenderWorker();
@@ -402,6 +434,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
                 PublishedRenderVersion = version;
                 PublishedViewVersion = viewVersion;
                 _renderAwaiting = false;
+                NotifyGraphicsBackend();
                 InvalidateVisual();
                 if (_geometryDirty && _interactiveRender)
                 {
@@ -423,6 +456,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
                 _renderError = "Preview rendering failed: " + error.Message;
                 _renderAwaiting = false;
                 ResetPointerOrbit();
+                NotifyGraphicsBackend();
                 InvalidateVisual();
             }, DispatcherPriority.Background);
         }
@@ -561,6 +595,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
             _cubeHover = null;
         }
         var delta = current - previous;
+        if (delta.X == 0 && delta.Y == 0) { e.Handled = true; return; }
         _dragStart = current;
         switch (_gesture)
         {
@@ -602,15 +637,19 @@ public sealed partial class ToolpathViewer : FrameworkElement
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        bool clearZoomBox = _gesture == Gesture.ZoomBox && _dragging;
+        double previousCubeOpacity = ViewCubeOpacity;
         _gestureButton = null;
         _gesture = Gesture.None;
         _dragStart = null;
         _cubeDragging = false;
         _dragging = false;
-        UpdateViewCubeHover(e.GetPosition(this));
+        UpdateViewCubeHover(e.GetPosition(this), ReadCubePose(out _), previousCubeOpacity);
         Cursor = Cursors.Hand;
         EndPointerOrbit();
-        InvalidateVisual();
+        // Hover changes and software detail settlement invalidate their own display.
+        // A plain click or release has no additional viewport pixels to update.
+        if (clearZoomBox) InvalidateVisual();
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
@@ -667,6 +706,13 @@ public sealed partial class ToolpathViewer : FrameworkElement
         // refreshes. Later input packets share that wake and the latest camera.
         if (_geometryDirty && _gpuFrameScheduled && _gpuDisplaying && _interactiveRender) return;
         _geometryDirty = true;
+        if (NativeRequested && _nativeHost is { Target: not 0 } && _program is not null && !_renderSuspended)
+        {
+            UpdateScale();
+            // The child HWND consumes the new camera immediately. Its publication updates
+            // the overlays. Redrawing the previous view here only adds compositor work.
+            if (TryRequestNativeRender() && _nativeDisplayed) return;
+        }
         GeometryVisualInvalidationCount++;
         InvalidateVisual();
     }
@@ -677,10 +723,21 @@ public sealed partial class ToolpathViewer : FrameworkElement
             InvalidateGpuRapidFrame();
         _interactiveRender = true;
         _wheelZoomInteractive = wheel;
-        _detailTimer.Interval = TimeSpan.FromMilliseconds(IsMouseCaptured ? 160 : 350);
-        DetailTimerRestartCount++;
-        _detailTimer.Stop();
-        _detailTimer.Start();
+        // A captured gesture settles at LostMouseCapture. Wheel and synthetic input
+        // have no release event, so extend one idle deadline without rescheduling a
+        // dispatcher operation for each high-resolution input packet.
+        if (IsMouseCaptured)
+        {
+            if (_detailTimer.IsEnabled) _detailTimer.Stop();
+            return;
+        }
+        _lastUncapturedInput = Stopwatch.GetTimestamp();
+        if (!_detailTimer.IsEnabled)
+        {
+            _detailTimer.Interval = DetailDelay;
+            _detailTimer.Start();
+            DetailTimerRestartCount++;
+        }
     }
 
     /// <summary>Accumulate trackball rotations between consecutive input samples.</summary>
@@ -709,6 +766,9 @@ public sealed partial class ToolpathViewer : FrameworkElement
         _detailTimer.Stop();
         if (!_interactiveRender) return;
         _interactiveRender = false;
+        // Native geometry, rapids and LOD already use their final quality during a drag.
+        // The pending last input (if any) will still publish its matching camera.
+        if (_nativeActive) { _renderRequestInteractive = false; return; }
         InvalidateGeometry();
     }
 
@@ -719,6 +779,14 @@ public sealed partial class ToolpathViewer : FrameworkElement
     private TextDrawing GetTextDrawing(TextDrawingKey key)
     {
         if (_textDrawingCache.TryGetValue(key, out var cached)) return cached;
+        cached = CreateTextDrawing(key);
+        if (_textDrawingCache.Count >= TextDrawingCacheLimit) _textDrawingCache.Clear();
+        _textDrawingCache.Add(key, cached);
+        return cached;
+    }
+
+    private static TextDrawing CreateTextDrawing(TextDrawingKey key)
+    {
         var text = new FormattedText(key.Text, key.Culture, FlowDirection.LeftToRight, TextTypeface,
             key.Size, key.Brush, null, TextFormattingMode.Display, key.PixelsPerDip);
         if (key.Weight != FontWeights.Normal) text.SetFontWeight(key.Weight);
@@ -729,12 +797,7 @@ public sealed partial class ToolpathViewer : FrameworkElement
         using (var context = drawing.Open())
             context.DrawText(text, key.Centered ? new Point(-width / 2, -height / 2) : new Point());
         drawing.Freeze();
-        cached = new TextDrawing(width, height, drawing);
-        // Stable labels fit comfortably; varying errors or DPI/culture changes must
-        // not retain an unbounded history of glyph drawings.
-        if (_textDrawingCache.Count >= TextDrawingCacheLimit) _textDrawingCache.Clear();
-        _textDrawingCache.Add(key, cached);
-        return cached;
+        return new TextDrawing(width, height, drawing);
     }
 
     private static void DrawText(DrawingContext dc, TextDrawing text, Point point)

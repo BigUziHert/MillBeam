@@ -20,8 +20,21 @@ public partial class App : Application
             string folder = e.Args.ElementAtOrDefault(gpuLibraryTest + 1) ?? Path.GetTempPath();
             Directory.CreateDirectory(folder);
             string? failure = ToolpathGpuRenderer.LibraryFailure;
+            if (failure is null)
+            {
+                try
+                {
+                    foreach (string driver in new[] { "D3D11", "OpenGL", "D3D12" })
+                    {
+                        using var library = new NativeViewerApi(driver);
+                        if (library.SetCubeAtlas is null || library.SetCube is null)
+                            throw new EntryPointNotFoundException($"{driver} is missing the view cube entry points.");
+                    }
+                }
+                catch (Exception ex) { failure = ex.ToString(); }
+            }
             File.WriteAllText(Path.Combine(folder, failure is null ? "gpu-library-results.txt" : "gpu-library-error.txt"),
-                failure ?? "PASS Loaded MillBeam.ViewerGpu.dll and resolved all viewer entry points.");
+                failure ?? "PASS Loaded all four graphics libraries and resolved their viewer entry points.");
             Shutdown(failure is null ? 0 : 1);
             return;
         }
@@ -60,32 +73,50 @@ public partial class App : Application
             }));
             return;
         }
+        string? mainTest = e.Args.FirstOrDefault(arg => arg is "--smoke-test" or "--job-ui-test"
+            or "--performance-test" or "--graphics-settings-test");
+        int testArgument = mainTest is null ? -1 : Array.IndexOf(e.Args, mainTest);
+        string testFolder = e.Args.ElementAtOrDefault(testArgument + 1) ?? Path.GetTempPath();
+        string errorFile = mainTest switch
+        {
+            "--graphics-settings-test" => "graphics-settings-error.txt",
+            "--performance-test" => "performance-smoke-error.txt",
+            "--job-ui-test" => "job-ui-smoke-error.txt",
+            _ => "ui-smoke-error.txt"
+        };
         DispatcherUnhandledException += (_, args) =>
         {
-            MessageBox.Show(args.Exception.Message, "MillBeam", MessageBoxButton.OK, MessageBoxImage.Error);
             args.Handled = true;
+            if (mainTest is null)
+                MessageBox.Show(args.Exception.Message, "MillBeam", MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+            {
+                Directory.CreateDirectory(testFolder);
+                File.AppendAllText(Path.Combine(testFolder, errorFile), args.Exception + Environment.NewLine);
+                Shutdown(1);
+            }
         };
-        var window = new MainWindow();
+        var window = mainTest is null ? new MainWindow() :
+            new MainWindow(Path.Combine(testFolder, "preferences-" + Guid.NewGuid().ToString("N"), "settings.json"));
         MainWindow = window;
-        if (e.Args.Contains("--smoke-test") || e.Args.Contains("--job-ui-test") || e.Args.Contains("--performance-test"))
+        if (mainTest is not null)
         {
-            bool performanceTest = e.Args.Contains("--performance-test");
-            bool jobUiTest = e.Args.Contains("--job-ui-test");
-            var index = Array.IndexOf(e.Args, performanceTest ? "--performance-test" : jobUiTest ? "--job-ui-test" : "--smoke-test");
-            string folder = index + 1 < e.Args.Length ? e.Args[index + 1] : Path.GetTempPath();
             window.Loaded += async (_, _) =>
             {
                 try
                 {
-                    if (performanceTest) await window.RunPerformanceSmokeTestAsync(folder, e.Args.Skip(index + 2).ToArray());
-                    else if (jobUiTest) await window.RunJobUiSmokeTestAsync(folder);
-                    else await window.RunSmokeTestAsync(folder);
+                    if (mainTest == "--graphics-settings-test")
+                        await window.RunGraphicsSettingsTestsAsync(testFolder, e.Args.Contains("--require-graphics-hardware"), e.Args.Contains("--expect-software"));
+                    else if (mainTest == "--performance-test")
+                        await window.RunPerformanceSmokeTestAsync(testFolder, e.Args.Skip(testArgument + 2).ToArray());
+                    else if (mainTest == "--job-ui-test") await window.RunJobUiSmokeTestAsync(testFolder);
+                    else await window.RunSmokeTestAsync(testFolder);
                     Shutdown(0);
                 }
                 catch (Exception ex)
                 {
-                    Directory.CreateDirectory(folder);
-                    File.WriteAllText(Path.Combine(folder, performanceTest ? "performance-smoke-error.txt" : jobUiTest ? "job-ui-smoke-error.txt" : "ui-smoke-error.txt"), ex.ToString());
+                    Directory.CreateDirectory(testFolder);
+                    File.WriteAllText(Path.Combine(testFolder, errorFile), ex.ToString());
                     Shutdown(1);
                 }
             };

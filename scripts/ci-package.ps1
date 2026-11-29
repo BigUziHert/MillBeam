@@ -13,7 +13,7 @@ if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -cne $Version) { thr
 Copy-Item -LiteralPath $exe -Destination $portable
 # Test with the same files that a standalone EXE download receives. A sidecar
 # DLL in the publish output would otherwise mask a missing bundled renderer.
-if (Test-Path -LiteralPath (Join-Path $portable 'MillBeam.ViewerGpu.dll')) { throw 'The single-file smoke folder contains a loose GPU library.' }
+if (Get-ChildItem -LiteralPath $portable -Filter 'MillBeam.Viewer*.dll' -File) { throw 'The single-file smoke folder contains a loose GPU library.' }
 & (Join-Path $PSScriptRoot 'ci-smoke.ps1') -Executable (Join-Path $portable 'MillBeam.exe') -ResultsDirectory $results
 foreach ($name in @('README.md', 'VALIDATION.txt')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $portable

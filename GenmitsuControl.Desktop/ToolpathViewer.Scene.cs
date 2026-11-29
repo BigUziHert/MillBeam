@@ -216,7 +216,7 @@ public sealed partial class ToolpathViewer
 
     private bool TryResolveOrbitFocus()
     {
-        if (_gpuDisplaying) return false;
+        if (UsesGpuRendering) return false;
         if (_pathCamera is not { } published || _pathFrame is not { } frame) return false;
         UpdateScale();
         var current = CurrentCamera();
@@ -261,6 +261,7 @@ public sealed partial class ToolpathViewer
         // other's pending work. GPU-prepared geometry already includes the pick index.
         _focusWorker ??= new ToolpathRenderWorker();
         if (_gpuRenderer is { } renderer) _focusWorker.SetPreparedFocusIndex(renderer.FocusIndex);
+        else if (_nativePresenter?.FocusIndex is { } nativeIndex) _focusWorker.SetPreparedFocusIndex(nativeIndex);
         var request = new ToolpathRenderWorker.Request(_program!, camera.Center, camera.Right, camera.Up,
             camera.Scale, camera.PanX, camera.PanY, camera.Width, camera.Height, _interactiveRender,
             _programRenderCancellation.Token, cancellation.Token);

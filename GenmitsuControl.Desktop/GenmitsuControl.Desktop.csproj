@@ -12,6 +12,7 @@
     <Product>MillBeam</Product>
     <AssemblyTitle>MillBeam</AssemblyTitle>
     <ApplicationIcon>Assets/MillBeam.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <Description>GRBL milling and laser setup controller for the PROVerXL 6050 Plus</Description>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../GenmitsuControl.Core/GenmitsuControl.Core.csproj" /></ItemGroup>
@@ -23,23 +24,30 @@
   <Target Name="BuildViewerGpu" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
       <_ViewerGpuEnabled Condition="'$(OS)' == 'Windows_NT' and '$(ViewerGpuBuildEnabled)' != 'false' and '$(PlatformTarget)' != 'x86' and ('$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'win-x64')">true</_ViewerGpuEnabled>
-      <_ViewerGpuDirectory>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/$(IntermediateOutputPath)native'))</_ViewerGpuDirectory>
-      <_ViewerGpuDll>$(_ViewerGpuDirectory)/MillBeam.ViewerGpu.dll</_ViewerGpuDll>
+      <_ViewerGpuDirectory>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'native'))</_ViewerGpuDirectory>
       <_ViewerGpuRequired Condition="'$(CI)' == 'true' or '$(ContinuousIntegrationBuild)' == 'true' or '$(RequireViewerGpu)' == 'true'">-RequireToolchain</_ViewerGpuRequired>
     </PropertyGroup>
+    <ItemGroup>
+      <ViewerModule Include="D3D9" Source="ToolpathGpu.cpp" Library="MillBeam.ViewerGpu.dll" />
+      <ViewerModule Include="D3D11" Source="D3D11Renderer.cpp" Library="MillBeam.ViewerD3D11.dll" />
+      <ViewerModule Include="D3D12" Source="D3D12Renderer.cpp" Library="MillBeam.ViewerD3D12.dll" />
+      <ViewerModule Include="OpenGL" Source="OpenGLRenderer.cpp" Library="MillBeam.ViewerOpenGL.dll" />
+    </ItemGroup>
     <Exec Condition="'$(_ViewerGpuEnabled)' == 'true'"
-          Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)/../scripts/build-viewer-gpu.ps1&quot; -SourcePath &quot;$(MSBuildProjectDirectory)/Native/ToolpathGpu.cpp&quot; -OutputDirectory &quot;$(_ViewerGpuDirectory)&quot; $(_ViewerGpuRequired)" />
-    <Warning Condition="'$(_ViewerGpuEnabled)' == 'true' and !Exists('$(_ViewerGpuDll)')" Code="MBGPU001"
-             Text="The optional native GPU viewer was not built because its C++ toolchain is unavailable. This build will use the CPU renderer." />
-    <ItemGroup Condition="'$(_ViewerGpuEnabled)' == 'true' and Exists('$(_ViewerGpuDll)')">
-      <None Include="$(_ViewerGpuDll)" Link="MillBeam.ViewerGpu.dll" TargetPath="MillBeam.ViewerGpu.dll"
+          Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)/../scripts/build-viewer-gpu.ps1&quot; -Backend %(ViewerModule.Identity) -SourcePath &quot;$(MSBuildProjectDirectory)/Native/%(ViewerModule.Source)&quot; -OutputDirectory &quot;$(_ViewerGpuDirectory)&quot; $(_ViewerGpuRequired)" />
+    <Warning Condition="'$(_ViewerGpuEnabled)' == 'true' and !Exists('$(_ViewerGpuDirectory)/%(ViewerModule.Library)')" Code="MBGPU001"
+             Text="The %(ViewerModule.Identity) viewer is unavailable. This build can use the software renderer." />
+    <ItemGroup Condition="'$(_ViewerGpuEnabled)' == 'true'">
+      <_ViewerGpuFiles Include="@(ViewerModule->'$(_ViewerGpuDirectory)/%(Library)')" />
+      <None Include="@(_ViewerGpuFiles)" Condition="Exists('%(_ViewerGpuFiles.Identity)')"
+            TargetPath="%(_ViewerGpuFiles.Filename)%(_ViewerGpuFiles.Extension)"
             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="false" />
       <FileWrites Include="$(_ViewerGpuDirectory)/*" />
     </ItemGroup>
-    <PropertyGroup Condition="'$(_ViewerGpuEnabled)' == 'true' and Exists('$(_ViewerGpuDll)')">
+    <PropertyGroup Condition="'$(_ViewerGpuEnabled)' == 'true'">
       <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     </PropertyGroup>
-    <Delete Files="$(TargetDir)MillBeam.ViewerGpu.dll" Condition="'$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDll)')" />
-    <Delete Files="$(PublishDir)MillBeam.ViewerGpu.dll" Condition="'$(PublishDir)' != '' and ('$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDll)'))" />
+    <Delete Files="$(TargetDir)%(ViewerModule.Library)" Condition="'$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDirectory)/%(ViewerModule.Library)')" />
+    <Delete Files="$(PublishDir)%(ViewerModule.Library)" Condition="'$(PublishDir)' != '' and ('$(_ViewerGpuEnabled)' != 'true' or !Exists('$(_ViewerGpuDirectory)/%(ViewerModule.Library)'))" />
   </Target>
 </Project>

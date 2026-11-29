@@ -119,24 +119,7 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
             if (segment.Rapid) rapids.Add(new(start, end, !previousRapid || start != previousEnd)); else cuts++;
             previousRapid = segment.Rapid; previousEnd = end;
         }
-        var simplified = new List<(double Tolerance, Vector3D[] Endpoints)>();
-        if (cuts >= 100_000)
-        {
-            double extent = (new Vector3D(program.Max.X, program.Max.Y, program.Max.Z)
-                - new Vector3D(program.Min.X, program.Min.Y, program.Min.Z)).Length;
-            int budget = Math.Min(80_000, cuts / 12);
-            foreach (double divisor in new[] { 4_096d, 32_768d, 262_144d })
-            {
-                double tolerance = extent / divisor;
-                var pairs = ToolpathRenderWorker.TrySimplifyGpuCuts(program, tolerance, budget, token);
-                if (pairs == null) break;
-                // If two levels have the same count, keep the finer bound. A denser
-                // level is retained only when it buys a distinct scale range.
-                if (simplified.Count > 0 && pairs.Length == simplified[^1].Endpoints.Length)
-                    simplified.RemoveAt(simplified.Count - 1);
-                simplified.Add((tolerance, pairs));
-            }
-        }
+        var simplified = PrepareSimplifiedCutLevels(program, cuts, token);
         int total = checked(cuts + simplified.Sum(level => level.Endpoints.Length / 2));
         var vertices = new float[checked(total * 6)];
         var groups = new List<CutGroup>();
@@ -198,6 +181,30 @@ internal sealed partial class ToolpathGpuRenderer : IDisposable
             FinishLevel(level.Tolerance);
         }
         return new PreparedGeometry(origin, cuts, vertices, levels.ToArray(), rapids.ToArray(), focusIndex.Complete());
+    }
+
+    internal static List<(double Tolerance, Vector3D[] Endpoints)> PrepareSimplifiedCutLevels(
+        GCodeProgram program, int cuts, CancellationToken token)
+    {
+        var simplified = new List<(double Tolerance, Vector3D[] Endpoints)>();
+        if (cuts >= 100_000)
+        {
+            double extent = (new Vector3D(program.Max.X, program.Max.Y, program.Max.Z)
+                - new Vector3D(program.Min.X, program.Min.Y, program.Min.Z)).Length;
+            int budget = Math.Min(80_000, cuts / 12);
+            foreach (double divisor in new[] { 4_096d, 32_768d, 262_144d })
+            {
+                double tolerance = extent / divisor;
+                var pairs = ToolpathRenderWorker.TrySimplifyGpuCuts(program, tolerance, budget, token);
+                if (pairs == null) break;
+                // If two levels have the same count, keep the finer bound. A denser
+                // level is retained only when it buys a distinct scale range.
+                if (simplified.Count > 0 && pairs.Length == simplified[^1].Endpoints.Length)
+                    simplified.RemoveAt(simplified.Count - 1);
+                simplified.Add((tolerance, pairs));
+            }
+        }
+        return simplified;
     }
 
     // Create/release the D3D9Ex device on its HWND thread. No D3DImage uses the

@@ -10,6 +10,7 @@ $exe = (Resolve-Path -LiteralPath $Executable).Path
 $results = [IO.Path]::GetFullPath($ResultsDirectory)
 foreach ($scenario in @(
     @{ Name = 'gpu-library'; Option = '--gpu-library-test'; Prefix = 'gpu-library' },
+    @{ Name = 'graphics-settings'; Option = '--graphics-settings-test'; Prefix = 'graphics-settings' },
     @{ Name = 'ui'; Option = '--smoke-test'; Prefix = 'ui-smoke' },
     @{ Name = 'job-ui'; Option = '--job-ui-test'; Prefix = 'job-ui-smoke' },
     @{ Name = 'shutdown'; Option = '--shutdown-test'; Prefix = 'shutdown-smoke' },

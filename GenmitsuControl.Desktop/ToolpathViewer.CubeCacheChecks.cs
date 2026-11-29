@@ -78,6 +78,7 @@ public sealed partial class ToolpathViewer
             viewer._cubeDrawingKey = currentKey with { PixelsPerDip = currentKey.PixelsPerDip * 1.5 };
             State("stale DPI key", () => { }, false);
             State("restored DPI key", () => { }, true);
+            viewer.CheckNativeCubeMesh(Check);
             return checks;
         }
         finally
@@ -85,5 +86,64 @@ public sealed partial class ToolpathViewer
             CultureInfo.CurrentCulture = originalCulture;
             viewer.RaiseEvent(new RoutedEventArgs(UnloadedEvent));
         }
+    }
+
+    private void CheckNativeCubeMesh(Action<bool, string> check)
+    {
+        var mesh = new NativeCubeMesh();
+        SetView("TOP");
+        var camera = CurrentCamera();
+        var idle = new CubeState(null, false, false);
+        const int topEdges = 4 * 18, isoEdges = 9 * 18;
+        check(mesh.Update(camera, idle) && mesh.Count == 6 + topEdges && mesh.Vertices[7] == .45f,
+            "a native top view uses one faded face in the same frame as the model");
+        check(!mesh.Update(camera with { PanX = 200, Scale = camera.Scale * 3 }, idle),
+            "native pan and zoom retain cube geometry when the orientation and bounds are unchanged");
+        check(mesh.Update(camera, new("TOP", true, false)) && mesh.Count == (9 + 7) * 6 + topEdges && mesh.Vertices[7] == 1,
+            "stationary face hover updates native highlight tiles, opacity and head-on controls");
+        check(mesh.Update(camera, new(null, false, true)) && mesh.Count == 6 + topEdges && mesh.Vertices[7] == 1 &&
+            mesh.Update(camera, idle) && mesh.Count == 6 + topEdges && mesh.Vertices[7] == .45f,
+            "a native cube keeps drag opacity outside and fades on drag release or hover leave");
+        var pose = ReadCubePose(out _);
+        var target = BuildCubeTargets(pose, true).Single(t => t.Name == "TOP");
+        var atlas = CubeAtlas.Load().GetAwaiter().GetResult();
+        int topTile = CubeAtlas.FaceTile(CubeFaces.ToList().FindIndex(f => f.Name == "TOP"), true, false);
+        int pixel = 4 * ((topTile / CubeAtlas.TilesAcross * CubeAtlas.TilePixels + CubeAtlas.Gutter + 14) * CubeAtlas.Width +
+            topTile % CubeAtlas.TilesAcross * CubeAtlas.TilePixels + CubeAtlas.Gutter + 14);
+        check(atlas.Pixels.AsSpan(pixel, 4).SequenceEqual(new byte[] { 255, 255, 255, 255 }) &&
+            Math.Abs((mesh.Vertices[0] + mesh.Vertices[16] + 2) * camera.Width / 4 - target.Center.X) < .001 &&
+            Math.Abs((2 - mesh.Vertices[1] - mesh.Vertices[17]) * camera.Height / 4 - target.Center.Y) < .001,
+            "native face texture and projected center match the WPF top-face hit target");
+        SetView("ISO");
+        camera = CurrentCamera();
+        check(mesh.Update(camera, idle) && mesh.Count == 3 * 6 + isoEdges && mesh.Update(camera, new("HOME", true, false)) &&
+            mesh.Count == 4 * 6 + isoEdges, "an isometric native frame has three faces and exposes only Home on hover");
+        static float FirstEdgePlateau(NativeCubeMesh m) => m.Vertices[(3 * 6 + 2) * 8 + 7];
+        mesh.Update(camera, idle, (int)camera.Width, (int)camera.Height);
+        check(Math.Abs(FirstEdgePlateau(mesh) - .8 * .45) < 1e-5 &&
+            mesh.Update(camera, idle, (int)(1.5 * camera.Width), (int)(1.5 * camera.Height)) &&
+            Math.Abs(FirstEdgePlateau(mesh) - .45) < 1e-5 && mesh.Count == 3 * 6 + isoEdges,
+            "isometric outlines use nine unique antialiased .8-DIP screen strokes at both 100% and 150% DPI");
+        float priorX = mesh.Vertices[0];
+        check(mesh.Update(camera with { Width = camera.Width + 200 }, new("HOME", true, false)) && mesh.Vertices[0] > priorX,
+            "a resized native viewport anchors its cube to the new right edge in normalized device coordinates");
+
+        _nativeActive = true;
+        var firstView = DesiredViewVersion;
+        UpdateViewCubeHover(target.Center);
+        check(_cubeAreaHovered && DesiredViewVersion == firstView + 1,
+            "hover arriving before the first native publication requests the updated appearance");
+        var outside = new Point(-1, -1);
+        _cubeDragging = true;
+        UpdateViewCubeHover(outside);
+        var releasedView = DesiredViewVersion;
+        double previousOpacity = ViewCubeOpacity;
+        _cubeDragging = false;
+        UpdateViewCubeHover(outside, ReadCubePose(out _), previousOpacity);
+        check(DesiredViewVersion == releasedView + 1 && ViewCubeOpacity == .45,
+            "releasing a cube drag outside requests the faded image at a stationary camera");
+        UpdateViewCubeHover(outside, ReadCubePose(out _), ViewCubeOpacity);
+        check(DesiredViewVersion == releasedView + 1, "an ordinary release outside the cube requests no extra native frame");
+        _nativeActive = false;
     }
 }

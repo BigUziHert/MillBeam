@@ -196,6 +196,10 @@ public partial class MainWindow
             "example import populates the file and toolpath");
         Assert(_controller is null && !StartJobButton.IsEnabled && PreviewSlider.IsEnabled,
             "offline import enables preview without connecting or enabling machine motion");
+        long idleRenders = UiStateRenderCount;
+        await Task.Delay(350);
+        RefreshControllerUi(null, EventArgs.Empty);
+        Assert(UiStateRenderCount == idleRenders, "idle offline preview leaves controller controls and workspace layout alone");
         Assert(PreviewSpeedText.Text == "1x" && PreviewTimeText.Text == "Est. " + FriendlyDuration(_program!.EstimatedDuration),
             "an imported file starts at 1x with its estimated job time visible");
         AssertLayout("loaded default workspace");
@@ -440,6 +444,13 @@ public partial class MainWindow
             "simulator connection and controller readback complete");
         Assert(_activeSimulator is not null && _usingSimulator && ConnectionBadge.Text == "SIMULATOR",
             "the connected device is the simulator");
+        Assert(_lastConnectedStateRender.HasValue, "the connected workspace keeps its timed status refresh");
+        var connectedBrush = ConnectionBadge.Foreground;
+        long connectedRenders = UiStateRenderCount;
+        _lastConnectedStateRender = 0;
+        RefreshControllerUi(null, EventArgs.Empty);
+        Assert(UiStateRenderCount == connectedRenders + 1 && ReferenceEquals(connectedBrush, ConnectionBadge.Foreground),
+            "the timed refresh updates connected status and reuses unchanged indicator brushes");
         Assert(WorkZeroCheck.IsEnabled && WorkZeroCheck.IsChecked != true && !StartJobButton.IsEnabled,
             "a connected file still requires work-zero and tool confirmation");
         await WaitUntil(() => _program?.MotionSettings is not null, "an offline file acquires the connected controller's timing limits");
