@@ -350,10 +350,24 @@
          <Button x:Name="ImportJobButton" Content="Import G-code" Click="ImportJob_Click" />
          <Button x:Name="DemoJobButton" Content="Load example" Click="DemoJob_Click" Background="Transparent" BorderThickness="0" MinHeight="30" Padding="8,4" FontSize="13" Margin="0,3,0,8" ToolTip="Load a sample toolpath for preview. Importing never moves the machine." />
          <Border Background="#F1F7FF" CornerRadius="9" Padding="11" Margin="0,0,0,12">
-          <StackPanel>
+          <Grid>
+           <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+           </Grid.ColumnDefinitions>
+           <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+           </Grid.RowDefinitions>
            <TextBlock x:Name="JobFileName" Text="No file loaded" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-           <TextBlock x:Name="JobFileSummary" Text=".nc · .gcode · .tap · .ngc" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,0" />
-          </StackPanel>
+           <TextBlock x:Name="JobFileSummary" Grid.Row="1" Text=".nc · .gcode · .tap · .ngc" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,0" />
+           <!-- Spans both text lines and is shorter than them, so the card keeps its height. -->
+           <Button x:Name="CloseJobButton" Grid.Column="1" Grid.RowSpan="2" Width="26" Height="26" MinHeight="0" Padding="0" Margin="8,0,0,0" VerticalAlignment="Center"
+                   Background="Transparent" BorderBrush="#CDDDF7" Click="CloseJob_Click" IsEnabled="False" AutomationProperties.Name="Close file"
+                   ToolTip="Close file — unload the toolpath. Does not affect the machine." ToolTipService.ShowOnDisabled="True">
+            <Path Data="M 0 0 L 8 8 M 8 0 L 0 8" Stroke="{StaticResource Ink}" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+           </Button>
+          </Grid>
          </Border>
          <Expander Header="File details" Foreground="{StaticResource Muted}" Margin="0,0,0,16">
           <TextBlock x:Name="JobDetails" Text="Import a file to inspect its toolpath." FontSize="13" TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="21" />
@@ -400,7 +414,7 @@
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="Auto" />
          </Grid.ColumnDefinitions>
-         <TextBox x:Name="CommandInput" Height="42" KeyDown="CommandInput_KeyDown" AutomationProperties.Name="GRBL command" ToolTip="Raw GRBL command: uses the controller's G20/G21 units, independent of the display units button. Commands may cause movement or enable the tool." />
+         <TextBox x:Name="CommandInput" Height="42" KeyDown="CommandInput_KeyDown" PreviewKeyDown="CommandInput_PreviewKeyDown" AutomationProperties.Name="GRBL command" ToolTip="Raw GRBL command: uses the controller's G20/G21 units, independent of the display units button. Commands may cause movement or enable the tool. Up and Down recall earlier commands without sending them." />
          <Button x:Name="SendButton" Grid.Column="1" Content="Send Command" Margin="12,0,0,0" Padding="22,6" Click="Send_Click" IsEnabled="False" />
         </Grid>
        </Grid>

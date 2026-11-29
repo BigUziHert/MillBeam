@@ -45,12 +45,20 @@ internal static class GraphicsPreferences
         if (!Choices.Any(choice => choice.Id == driver)) throw new ArgumentOutOfRangeException(nameof(driver));
         var document = ReadDocument(path);
         document["graphicsDriver"] = driver;
+        WriteDocument(path, document);
+    }
+
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
+    /// <summary>Replaces the whole settings file through a temporary file, so an interrupted write never leaves partial JSON.</summary>
+    internal static void WriteDocument(string path, JsonObject document)
+    {
         string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         Directory.CreateDirectory(directory);
         string temp = Path.Combine(directory, "." + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
-            File.WriteAllText(temp, document.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.WriteAllText(temp, document.ToJsonString(IndentedJson));
             File.Move(temp, path, overwrite: true);
         }
         finally
@@ -59,7 +67,11 @@ internal static class GraphicsPreferences
         }
     }
 
-    private static JsonObject ReadDocument(string path)
+    /// <summary>
+    /// Reads the shared settings document. A missing or malformed file is an empty document;
+    /// a file that exists but cannot be read throws, so callers never overwrite it blindly.
+    /// </summary>
+    internal static JsonObject ReadDocument(string path)
     {
         try
         {
