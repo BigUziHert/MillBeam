@@ -38,6 +38,8 @@ public sealed record ControllerSnapshot(
     public bool JogPausing { get; init; }
     public bool CanPauseJog { get; init; }
     public bool CanResumeJog { get; init; }
+    /// <summary>A hold-to-jog stream is active, from its start until its motion has stopped and Idle is confirmed.</summary>
+    public bool IsContinuousJogging { get; init; }
 
     /// <summary>Current feed from the latest fresh status report (FS/F field), in mm/min; null when unknown or not reported.</summary>
     public double? LiveFeedRate { get; init; }

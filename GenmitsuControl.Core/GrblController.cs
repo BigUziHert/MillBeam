@@ -107,6 +107,7 @@ public sealed partial class GrblController : IAsyncDisposable
                     JogPausing = _jog?.Phase == JogPhase.Pausing,
                     CanPauseJog = _connected && _ready && fresh && !_busy && !_terminating && _state == "Jog" && _jog?.Phase == JogPhase.Running,
                     CanResumeJog = idle && !_busy && !_terminating && _jog?.Phase == JogPhase.Paused && _machine is not null && _unitsKnown,
+                    IsContinuousJogging = _continuousJog is not null,
                     // A stale speed or pin state must not be presented as live.
                     LiveFeedRate = fresh ? _liveFeed : null,
                     LiveSpindleSpeed = fresh ? _liveSpindle : null,
@@ -525,9 +526,10 @@ public sealed partial class GrblController : IAsyncDisposable
         Changed();
     }, ct, preserveJog: true);
 
-    /// <summary>GRBL real-time jog cancel (0x85). This bypasses the command/operation queue.</summary>
+    /// <summary>GRBL real-time jog cancel (0x85). This bypasses the command/operation queue and also releases a continuous jog.</summary>
     public async Task CancelJogAsync(CancellationToken ct = default)
     {
+        bool continuous = false;
         lock (_sync)
         {
             if (!_connected) throw new InvalidOperationException("Connect to the controller first.");
@@ -535,13 +537,20 @@ public sealed partial class GrblController : IAsyncDisposable
             // Invalidate before waiting for the write lock so an in-flight
             // pause/resume cannot enqueue movement after Stop was pressed.
             ClearJogLocked();
+            // The same flag stops a continuous jog's segments; this 0x85 is its cancel.
+            // That operation reports the outcome once Idle is confirmed.
+            if (_continuousJog is { } hold && RequestContinuousJogStopLocked(hold, ContinuousJogStop.Released, claimCancel: true))
+            {
+                _message = "Stopping continuous jog…";
+                continuous = true;
+            }
         }
         Changed();
         WriteLog("> [Jog cancel 0x85]");
         try
         {
             await WriteBytesAsync([0x85], ct).ConfigureAwait(false);
-            SetMessage("Jog cancel sent; any saved jog was discarded. Wait for Idle before another movement.");
+            if (!continuous) SetMessage("Jog cancel sent; any saved jog was discarded. Wait for Idle before another movement.");
         }
         catch (Exception ex)
         {
@@ -760,7 +769,7 @@ public sealed partial class GrblController : IAsyncDisposable
         WriteLog("Position report received; waiting for the controller's WCO before showing both coordinate systems.");
     }
 
-    private async Task<string[]> SendCommandAsync(string command, CancellationToken ct, TimeSpan? timeout = null, JogIntent? jog = null, JobRun? job = null)
+    private async Task<string[]> SendCommandAsync(string command, CancellationToken ct, TimeSpan? timeout = null, JogIntent? jog = null, JobRun? job = null, ContinuousJog? hold = null)
     {
         PendingCommand pending;
         long generation;
@@ -784,7 +793,7 @@ public sealed partial class GrblController : IAsyncDisposable
                 await WriteJobCommandAsync(command, job, ct).ConfigureAwait(false);
                 return await WaitForJobAcknowledgementAsync(pending, job, ct).ConfigureAwait(false);
             }
-            await WriteBytesAsync(Encoding.ASCII.GetBytes(command + "\n"), ct, jog).ConfigureAwait(false);
+            await WriteBytesAsync(Encoding.ASCII.GetBytes(command + "\n"), ct, jog, hold).ConfigureAwait(false);
             return await pending.Completion.Task.WaitAsync(timeout ?? _commandTimeout, ct).ConfigureAwait(false);
         }
         catch (TimeoutException)
@@ -803,6 +812,8 @@ public sealed partial class GrblController : IAsyncDisposable
         }
         catch (GrblCommandException) { throw; }
         catch (JogIntentCancelledException) { throw; }
+        // Withheld before any byte was written; the command stream stays synchronized.
+        catch (ContinuousJogStoppedException) { throw; }
         catch (Exception ex)
         {
             if (IsCurrent(generation)) await TerminateAsync($"Serial command failed: {ex.Message}. Connection closed.", false).ConfigureAwait(false);
@@ -848,7 +859,7 @@ public sealed partial class GrblController : IAsyncDisposable
         finally { lock (_sync) _statusWaiters.Remove(waiter); }
     }
 
-    private async Task WriteBytesAsync(byte[] bytes, CancellationToken ct, JogIntent? jog = null)
+    private async Task WriteBytesAsync(byte[] bytes, CancellationToken ct, JogIntent? jog = null, ContinuousJog? hold = null)
     {
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -873,7 +884,14 @@ public sealed partial class GrblController : IAsyncDisposable
                         jog.CommandDispatched = true;
                     }
                 }
+                // The same linearization for continuous-jog segments. Once a release has set
+                // the stop flag under this lock, no further segment is written. A segment that
+                // won the lock reaches the port before the release's 0x85 (the write gate
+                // orders them), and the stop sequence cancels again after its response.
+                if (hold is not null && (hold.StopRequested || !ReferenceEquals(_continuousJog, hold)))
+                    throw new ContinuousJogStoppedException();
                 ct.ThrowIfCancellationRequested();
+                if (hold is not null) hold.SegmentInFlight = true;
                 write = _transport.WriteAsync(bytes, ct);
             }
             await write.ConfigureAwait(false);
@@ -1086,13 +1104,17 @@ public sealed partial class GrblController : IAsyncDisposable
             .Select(axis => string.Create(Invariant, $"{axis}{AxisValue(values, axis):0.####}")));
     private bool IsAtJogTargetLocked(JogIntent jog, AxisPosition position) => "XYZ".All(axis =>
         Math.Abs(AxisValue(position, axis) - AxisValue(jog.Target, axis)) <= JogPathToleranceLocked(jog, axis));
-    private bool IsOnJogPathLocked(JogIntent jog, AxisPosition position)
+    private bool IsOnJogPathLocked(JogIntent jog, AxisPosition position) =>
+        IsOnLine(jog.Start, jog.Delta, position, axis => JogPathToleranceLocked(jog, axis));
+
+    /// <summary>True when <paramref name="position"/> lies between start and start + delta, every axis within its tolerance.</summary>
+    private static bool IsOnLine(AxisPosition lineStart, AxisPosition lineDelta, AxisPosition position, Func<char, double> axisTolerance)
     {
         double minimumProgress = 0, maximumProgress = 1;
         foreach (char axis in "XYZ")
         {
-            double tolerance = JogPathToleranceLocked(jog, axis);
-            double current = AxisValue(position, axis), start = AxisValue(jog.Start, axis), delta = AxisValue(jog.Delta, axis);
+            double tolerance = axisTolerance(axis);
+            double current = AxisValue(position, axis), start = AxisValue(lineStart, axis), delta = AxisValue(lineDelta, axis);
             if (delta == 0)
             {
                 if (Math.Abs(current - start) > tolerance) return false;
@@ -1161,6 +1183,12 @@ public sealed partial class GrblController : IAsyncDisposable
         _inputPins = _accessories = null;
         _feedOverride = _rapidOverride = _spindleOverride = null;
         _lastProbe = null;
+        // A reset or closed session ends the stream; its token and this flag stop any further segment.
+        if (_continuousJog is not null)
+        {
+            _continuousJog.StopRequested = true;
+            _continuousJog = null;
+        }
         InvalidateCoordinatesLocked();
     }
 

@@ -40,6 +40,10 @@ internal sealed class FakeTransport : IGrblTransport
     public double JogFeed { get; private set; }
     public Action<byte>? BeforeRealtime { get; set; }
     public string? FailNextCommand { get; set; }
+    /// <summary>The reply sent instead of 'ok' for <see cref="FailNextCommand"/>.</summary>
+    public string FailureResponse { get; set; } = "error:9";
+    /// <summary>The [OPT:…] line returned by $I, or null for a controller without build options.</summary>
+    public string? BuildOptions { get; set; }
     public string? DropNextCommand { get; set; }
     public int? IgnoreSettingWrite { get; set; }
     public bool IgnoreClearG54 { get; set; }
@@ -119,7 +123,7 @@ internal sealed class FakeTransport : IGrblTransport
         {
             Commands.Enqueue(command);
             BeforeCommand?.Invoke(command);
-            if (Matches(FailNextCommand, command)) { FailNextCommand = null; Emit("error:9"); continue; }
+            if (Matches(FailNextCommand, command)) { FailNextCommand = null; Emit(FailureResponse); continue; }
             if (Matches(DropNextCommand, command)) { DropNextCommand = null; continue; }
             if (Matches(DelayReplyTo, command))
             {
@@ -147,6 +151,7 @@ internal sealed class FakeTransport : IGrblTransport
             Emit($"[TLO:{Number(Report(ToolLength))}]");
             Emit(_probeReport);
         }
+        else if (command == "$I") { if (BuildOptions is { } options) Emit(options); }
         else if (command == "$G") Emit($"[GC:G0 {ActiveWcs} G17 {(ParserInches ? "G20" : "G21")} G90 G94 M5 M9 T0 F0 S0]");
         else if (Regex.Match(command, @"^\$(\d+)\s*=\s*([-+\d.]+)$") is { Success: true } setting)
         {
@@ -228,7 +233,9 @@ internal sealed class FakeTransport : IGrblTransport
                 var axis = words.Where(w => w.Letter == name).ToArray();
                 return axis.Length == 0 ? start : axis.Single().Value * scale + (incremental ? start : machineCoordinates ? 0 : offset);
             }
-            JogTarget = new(Axis('X', Machine.X, G54.X + G92.X), Axis('Y', Machine.Y, G54.Y + G92.Y), Axis('Z', Machine.Z, G54.Z + G92.Z + ToolLength));
+            // Like GRBL's planner, a jog line received while jogging extends the jog from its planned end.
+            var origin = JogTarget ?? Machine;
+            JogTarget = new(Axis('X', origin.X, G54.X + G92.X), Axis('Y', origin.Y, G54.Y + G92.Y), Axis('Z', origin.Z, G54.Z + G92.Z + ToolLength));
             JogFeed = words.Single(w => w.Letter == 'F').Value * scale;
             State = "Jog";
         }
@@ -308,6 +315,13 @@ internal sealed class FakeTransport : IGrblTransport
         if (JogTarget is not { } target || !IsOpen) return;
         Machine = new(Machine.X + (target.X - Machine.X) * fraction, Machine.Y + (target.Y - Machine.Y) * fraction, Machine.Z + (target.Z - Machine.Z) * fraction);
         if (fraction >= 1) { JogTarget = null; State = "Idle"; }
+    }
+    /// <summary>Move along the straight line to the planned jog end by at most <paramref name="distance"/> mm; Idle on arrival.</summary>
+    public void AdvanceJogBy(double distance)
+    {
+        if (JogTarget is not { } target || !IsOpen) return;
+        double remaining = Math.Sqrt(Math.Pow(target.X - Machine.X, 2) + Math.Pow(target.Y - Machine.Y, 2) + Math.Pow(target.Z - Machine.Z, 2));
+        AdvanceJog(remaining <= distance ? 1 : distance / remaining);
     }
     public void CompleteJogCancel() { JogTarget = null; State = "Idle"; }
     public void CompleteWorkMove()

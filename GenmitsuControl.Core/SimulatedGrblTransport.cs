@@ -10,7 +10,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private readonly object _gate = new();
     private readonly StringBuilder _input = new();
     private readonly Queue<string> _queuedCommands = new();
-    private readonly Queue<(double[] Target, double Feed, FeedKind Kind)> _plannedMoves = new();
+    // A planned move runs after the current one; jog segments keep their Jog state and real duration.
+    private readonly Queue<(double[] Target, double Feed, FeedKind Kind, string State, TimeSpan? Duration)> _plannedMoves = new();
     private double[]? _plannerEnd;
     private const int PlannerCapacity = 15;
     private readonly SortedDictionary<int, double> _settings = new()
@@ -102,7 +103,20 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                 else if (value == 0x18) Reset(lines);
                 else if (value == 0x85)
                 {
-                    if (_state == "Jog") { CancelMotion(); _state = "Idle"; }
+                    if (_state == "Jog")
+                    {
+                        // GRBL flushes every planned jog segment. A jog line still waiting for
+                        // planner space is parsed afterwards and starts a new jog, as on GRBL.
+                        CancelMotion();
+                        _plannedMoves.Clear();
+                        _plannerEnd = null;
+                        _state = "Idle";
+                        while (_queuedCommands.TryPeek(out var next) && !MustWaitForPlanner(next))
+                        {
+                            _queuedCommands.Dequeue();
+                            ProcessCommand(next, lines);
+                        }
+                    }
                 }
                 else if (value == (byte)'!')
                 {
@@ -195,7 +209,9 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             StartMotion([-1, -1, -1], "Home", acknowledgeAtEnd: true);
             return;
         }
-        if (_state != "Idle" && !(_state == "Run" && !command.StartsWith('$')))
+        // GRBL accepts further jog lines while jogging and plans them behind the current one.
+        bool jogWhileJogging = _state == "Jog" && command.StartsWith("$J=", StringComparison.Ordinal);
+        if (_state != "Idle" && !jogWhileJogging && !(_state == "Run" && !command.StartsWith('$')))
         {
             lines.Add(_state == "Alarm" ? "error:9" : "error:8");
             return;
@@ -233,7 +249,10 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             // so a cancelled move's remaining travel cannot be confused with its full step.
             var words = Regex.Matches(command[3..], @"([A-Z])([-+]?(?:\d+(?:\.\d*)?|\.\d+))");
             if (string.Concat(words.Select(word => word.Value)) != command[3..]) { lines.Add("error:20"); return; }
-            var target = (double[])_machine.Clone();
+            // Like GRBL's parser position, a jog planned behind a running jog starts where that one ends.
+            bool append = jogWhileJogging && _motionCancellation is not null;
+            var origin = append && _plannerEnd is not null ? _plannerEnd : _machine;
+            var target = (double[])origin.Clone();
             bool? incremental = null;
             var machineCoordinates = false;
             double? scale = null;
@@ -258,10 +277,15 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             if (incremental is null || scale is null || feed is null || !double.IsFinite(feed.Value) || feed <= 0 || axes.Count == 0 || (machineCoordinates && incremental.Value))
             { lines.Add("error:22"); return; }
             foreach (var axis in axes)
-                target[axis] = target[axis] * scale.Value + (incremental.Value ? _machine[axis] : machineCoordinates ? 0 : _g54[axis]);
-            StartMotion(target, "Jog", acknowledgeAtEnd: false);
-            _feed = feed.Value * scale.Value;
-            _feedKind = FeedKind.Fixed;
+                target[axis] = target[axis] * scale.Value + (incremental.Value ? origin[axis] : machineCoordinates ? 0 : _g54[axis]);
+            if (append) _plannedMoves.Enqueue((target, feed.Value * scale.Value, FeedKind.Fixed, "Jog", JogDuration(origin, target, feed.Value * scale.Value)));
+            else
+            {
+                StartMotion(target, "Jog", acknowledgeAtEnd: false);
+                _feed = feed.Value * scale.Value;
+                _feedKind = FeedKind.Fixed;
+            }
+            _plannerEnd = target;
             lines.Add("ok");
             return;
         }
@@ -347,7 +371,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                 _feed = feed;
                 _feedKind = kind;
             }
-            else _plannedMoves.Enqueue((target, feed, kind));
+            else _plannedMoves.Enqueue((target, feed, kind, "Run", null));
             _plannerEnd = target;
         }
         lines.Add("ok");
@@ -358,6 +382,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     {
         if (_motionCancellation is null) return false;
         if (_motionState == "Idle") return true; // G4 waits before parsing the next block.
+        // A jog line waits for planner space while jogging; in any other state GRBL rejects it at once.
+        if (command.StartsWith("$J=", StringComparison.Ordinal)) return _state == "Jog" && _plannedMoves.Count + 1 >= PlannerCapacity;
         if (command.StartsWith('$')) return false;
         return _held || _plannedMoves.Count + 1 >= PlannerCapacity ||
             command.Contains('M') || command.Contains("G4", StringComparison.Ordinal) || command.StartsWith("G10", StringComparison.Ordinal) ||
@@ -458,7 +484,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                             else if (acknowledgeAtEnd) completionLines.Add("ok");
                             if (_plannedMoves.TryDequeue(out var nextMove))
                             {
-                                StartMotion(nextMove.Target, "Run", acknowledgeAtEnd: false);
+                                StartMotion(nextMove.Target, nextMove.State, acknowledgeAtEnd: false, nextMove.Duration);
                                 _feed = nextMove.Feed;
                                 _feedKind = nextMove.Kind;
                             }
@@ -478,6 +504,26 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             catch (OperationCanceledException) { }
             finally { cancellation.Dispose(); }
         });
+    }
+
+    /// <summary>
+    /// A jog segment planned behind a running jog takes about as long as GRBL would need at its
+    /// feed (limited by $110–$112), so a streamed continuous jog moves at its commanded speed. It is
+    /// never longer than <see cref="MotionDuration"/>, which still times a jog started from Idle.
+    /// </summary>
+    private TimeSpan JogDuration(double[] origin, double[] target, double feed)
+    {
+        double distance = Math.Sqrt(Enumerable.Range(0, 3).Sum(axis => Math.Pow(target[axis] - origin[axis], 2)));
+        double rate = feed;
+        for (var axis = 0; axis < 3; axis++)
+        {
+            double travel = Math.Abs(target[axis] - origin[axis]);
+            if (travel > 0 && _settings.TryGetValue(110 + axis, out double maximum) && maximum > 0) rate = Math.Min(rate, maximum * distance / travel);
+        }
+        var longest = MotionDuration > TimeSpan.Zero ? MotionDuration : TimeSpan.FromMilliseconds(20);
+        if (!(rate > 0) || !(distance > 0)) return TimeSpan.FromMilliseconds(1);
+        double milliseconds = Math.Clamp(distance / rate * 60000, 1, Math.Max(1, longest.TotalMilliseconds));
+        return TimeSpan.FromMilliseconds(milliseconds);
     }
 
     private void CancelMotion()
