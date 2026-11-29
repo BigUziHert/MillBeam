@@ -73,8 +73,10 @@ public partial class MainWindow
                 JobFileName, JobStateText, JobMessageText, WorkZeroCheck, StartJobButton,
                 PauseJobButton, StopJobButton, JobProgressBar, JobLineText, JobElapsedText,
                 PreviewSlider, PreviewPlayButton, PreviewSlowerButton, PreviewFasterButton, PreviewSpeedText,
-                PreviewStartButton, PreviewEndButton, PreviewTimeText, ConsoleCard, StopButton, UpdatesButton
-            };
+                PreviewStartButton, PreviewEndButton, PreviewTimeText, ConsoleCard, StopButton, UpdatesButton,
+                CloseJobButton, KeyboardJogToggle, ProbeZButton, LiveStatusStrip, LiveFeedText, LiveSpindleText,
+                FeedOverrideText, SpindleOverrideText
+            }.Concat(OverrideButtons).Concat(PinChipBorders);
             foreach (var control in controls)
             {
                 var bounds = Bounds(control, Viewport);
@@ -188,6 +190,7 @@ public partial class MainWindow
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         Assert(_controller is null, "job UI smoke test begins offline");
         Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled, "an empty workspace cannot start or preview a job");
+        Assert(!CloseJobButton.IsEnabled && CloseJobButton.IsVisible, "an empty workspace shows Close file disabled, with nothing to close");
         AssertLayout("empty workspace");
         await CaptureReady("MillBeam-job-empty.png");
 
@@ -196,6 +199,7 @@ public partial class MainWindow
             "example import populates the file and toolpath");
         Assert(_controller is null && !StartJobButton.IsEnabled && PreviewSlider.IsEnabled,
             "offline import enables preview without connecting or enabling machine motion");
+        Assert(CloseJobButton.IsEnabled, "a loaded file can be closed");
         long idleRenders = UiStateRenderCount;
         await Task.Delay(350);
         RefreshControllerUi(null, EventArgs.Empty);
@@ -482,6 +486,7 @@ public partial class MainWindow
             && !PreviewSlowerButton.IsEnabled && !PreviewFasterButton.IsEnabled && !PreviewStartButton.IsEnabled && !PreviewEndButton.IsEnabled
             && !StartJobButton.IsEnabled && StopJobButton.IsEnabled && StopButton.IsEnabled,
             "job streaming locks import and preview while preserving stop controls");
+        Assert(!CloseJobButton.IsEnabled, "a running job's file cannot be closed");
         AssertLayout("running workspace");
         await CaptureReady("MillBeam-job-running.png");
         var runningJobActionBounds = new[] { StartJobButton, PauseJobButton, StopJobButton }
@@ -589,6 +594,36 @@ public partial class MainWindow
             "expanding the console retains its output and command input");
         await CaptureReady("MillBeam-job-console.png");
         ConsoleExpander.IsExpanded = false;
+        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+
+        // Close file while connected: only the loaded toolpath goes; the controller is never commanded.
+        Assert(CloseJobButton.IsEnabled && _program?.Name == "completion-check.nc" && _controller!.Snapshot.IsIdle,
+            "a completed file can be closed while the simulator stays connected and Idle");
+        RenderState();
+        int closeLogStart = LogMark();
+        var positionBeforeClose = _controller.Snapshot.MachinePosition;
+        Click(CloseJobButton);
+        Assert(_program is null && _runProgram is null && _displayedRunProgram is null, "Close file unloads the toolpath");
+        // Status polling continues meanwhile; nothing may be sent to the controller.
+        await Task.Delay(600);
+        RenderState();
+        string closeLog = LogSince(closeLogStart);
+        Assert(JobFileName.Text == "No file loaded" && JobFileSummary.Text == ".nc · .gcode · .tap · .ngc"
+            && JobStateText.Text == "Import a file to begin" && JobMessageText.Text == "You can preview files without connecting a machine."
+            && JobDetails.Text == "Import a file to inspect its toolpath." && JobLineText.Text == "No commands sent"
+            && JobProgressBar.Value == 0 && JobProgressText.Text == "0%" && JobElapsedText.Text == "Elapsed  00:00"
+            && PreviewTimeText.Text == "Est. —" && PreviewSpeedText.Text == "1x" && Equals(WorkZeroCheck.Content, "Work zero & tool checked"),
+            "closing the file restores the exact empty-workspace texts");
+        Assert(!StartJobButton.IsEnabled && !PreviewSlider.IsEnabled && !PreviewPlayButton.IsEnabled && !PreviewStartButton.IsEnabled
+            && !PreviewEndButton.IsEnabled && PreviewSlider.Value == 0 && WorkZeroCheck.IsChecked != true && !WorkZeroCheck.IsEnabled
+            && !CloseJobButton.IsEnabled && ImportJobButton.IsEnabled && DemoJobButton.IsEnabled,
+            "a closed file cannot be started or previewed, and another file can be imported");
+        Assert(closeLog.Contains("[Job] completion-check.nc closed. No machine command sent.", StringComparison.Ordinal)
+            && !closeLog.Contains("> ", StringComparison.Ordinal) && _controller.Snapshot is { Connected: true, IsIdle: true }
+            && _controller.Snapshot.MachinePosition == positionBeforeClose,
+            "closing the file is logged and sends no controller command; the connected machine does not move");
+        AssertLayout("closed file workspace");
+        await CaptureReady("MillBeam-job-closed.png");
         Click(DisconnectButton);
         await WaitUntil(() => _controller?.Snapshot.Connected != true && !_uiBusy,
             "job UI smoke test releases the simulator connection");

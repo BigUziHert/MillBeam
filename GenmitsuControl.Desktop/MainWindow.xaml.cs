@@ -728,7 +728,11 @@ public partial class MainWindow : Window
         var checks = new List<string>();
         var stationaryControls = new FrameworkElement[] { UnitsButton, ConnectionBadgeBorder, PortPicker, ConnectButton,
             MillingButton, LaserButton, JogPad, ZJogPad, DistancePicker, ZDistancePicker, FeedPicker, ZFeedPicker,
-            PauseJogButton, WorkButton, HomeButton, SetDatumButton, ClearDatumButton, ConsoleCard, CommandInput, StopButton, UpdatesButton };
+            PauseJogButton, WorkButton, HomeButton, SetDatumButton, ClearDatumButton, ConsoleCard, CommandInput, StopButton, UpdatesButton,
+            // Keyboard jog, Probe Z, Close file and every live-strip control and pin chip are fixed-size
+            // too; only their texts and colours change with status reports.
+            KeyboardJogToggle, ProbeZButton, CloseJobButton, LiveStatusStrip }
+            .Concat(OverrideButtons).Concat(PinChipBorders).ToArray();
         Rect[]? stableBounds = null;
         bool resizingForTest = false;
         string currentAction = "initial layout";
@@ -765,13 +769,17 @@ public partial class MainWindow : Window
             AssertStableLayout(currentAction + " requested");
         }
         Rect Bounds(FrameworkElement element) => element.TransformToAncestor(Viewport).TransformBounds(new Rect(element.RenderSize));
+        // In Alarm, Unlock takes Work's place in the same fixed cell (a collapsed Work button has no
+        // size). That slot is tracked through whichever button is shown and must not move either.
+        Rect SlotBounds(FrameworkElement element) => Bounds(ReferenceEquals(element, WorkButton)
+            && WorkButton.Visibility != Visibility.Visible ? UnlockButton : element);
         EventHandler watchLayout = (_, _) =>
         {
             if (resizingForTest || stableBounds is null) return;
             observedLayouts++;
             for (int i = 0; i < stationaryControls.Length; i++)
             {
-                Rect before = stableBounds[i], after = Bounds(stationaryControls[i]);
+                Rect before = stableBounds[i], after = SlotBounds(stationaryControls[i]);
                 if (Math.Abs(before.X - after.X) > .5 || Math.Abs(before.Y - after.Y) > .5
                     || Math.Abs(before.Width - after.Width) > .5 || Math.Abs(before.Height - after.Height) > .5)
                     layoutFailure ??= $"{stationaryControls[i].Name} shifted during {currentAction}: {before} -> {after}.";
@@ -820,7 +828,10 @@ public partial class MainWindow : Window
             var controls = new FrameworkElement[] { BrandLogo, ConnectionBadgeBorder, PortPicker, RefreshPortsButton,
                 ConnectButton, DisconnectButton, MillingButton, LaserButton, JogPad, ZJogPad, DistancePicker,
                 FeedPicker, ZDistancePicker, ZFeedPicker, UnitsButton, PauseJogButton, CancelJogButton, SetDatumButton, ClearDatumButton, HomeButton,
-                WorkButton, ConsoleOutput, CommandInput, SendButton, StopButton, UpdatesButton };
+                WorkButton, ConsoleOutput, CommandInput, SendButton, StopButton, UpdatesButton,
+                KeyboardJogToggle, ProbeZButton, CloseJobButton, LiveStatusStrip, LiveFeedLabel, LiveFeedText, LiveSpindleLabel,
+                LiveSpindleText, FeedOverrideText, SpindleOverrideText, RapidOverrideLabel, InputPinsLabel }
+                .Concat(OverrideButtons).Concat(PinChipBorders).ToArray();
             foreach (var control in controls)
             {
                 var bounds = Bounds(control);
@@ -965,7 +976,7 @@ public partial class MainWindow : Window
             WindowState = originalState;
             await Task.Delay(120);
             UpdateLayout();
-            stableBounds = stationaryControls.Select(Bounds).ToArray();
+            stableBounds = stationaryControls.Select(SlotBounds).ToArray();
             resizingForTest = false;
         }
         Assert(Title == "MillBeam · G-code Workspace" && BrandLogo.ToolTip.ToString() == "MillBeam · CNC & Laser Control"
@@ -975,17 +986,18 @@ public partial class MainWindow : Window
             "Windows receives both large and small MillBeam window icons");
         Assert(ModePanel.Visibility == Visibility.Collapsed && ConnectionBadge.Text == "DISCONNECTED", "Disconnected header has one connection indicator");
         UpdateLayout();
-        stableBounds = stationaryControls.Select(Bounds).ToArray();
+        stableBounds = stationaryControls.Select(SlotBounds).ToArray();
         // Run before layout/menu checks select any dropdown item: this is the
         // untouched launch -> units toggle sequence, including template startup.
         RunStartupPresetSmokeTests(Assert, Click, name => Capture(name));
         AssertFits("disconnected default window");
-        stableBounds = stationaryControls.Select(Bounds).ToArray();
+        stableBounds = stationaryControls.Select(SlotBounds).ToArray();
         LayoutUpdated += watchLayout;
         Assert(Math.Abs(Bounds(ConnectionBadgeBorder).Right - Bounds(HeaderBar).Right + 28 * Bounds(RootLayout).Width / RootLayout.ActualWidth) < 1,
             "Connection indicator occupies the far right of the header");
         Capture("MillBeam-disconnected-preview.png");
         Assert(!LaserButton.IsEnabled && !SetDatumButton.IsEnabled, "Disconnected mutation controls disabled");
+        AssertLiveStripOffline(Assert, "Disconnected launch");
         Assert(UpdatesButton.IsEnabled, "Update check is available while disconnected");
         PortPicker.SelectedItem = SimulatorPort;
         Click(ConnectButton); await WaitReady();
@@ -1011,11 +1023,13 @@ public partial class MainWindow : Window
         Assert(_localError is not null && ControllerStateText.Text == "ERROR" && ControllerStateText.ToolTip.ToString()!.Contains(_localError),
             "Rejected command displays ERROR in the fixed state badge with its explanation in the tooltip");
         Assert(ConsoleOutput.Text.Contains("error:", StringComparison.OrdinalIgnoreCase), "Controller error remains visible in console");
+        AssertReadableControllerError(Assert);
         await CheckDesktopSizes("controller error");
         CommandInput.Text = "$120=999";
         Click(SendButton); await WaitReady();
         Assert(!Controller.Snapshot.ModeVerified && !ModeText.Text.EndsWith("· Verified") && SettingsText.Text.Contains("999"), "Mixed profile displays actual readback without a Verified label");
         Assert(ConsoleOutput.Text.Contains("ATTENTION: Controller settings are unverified"), "Mixed controller profile attention is recorded in the console");
+        await RunConsoleHistorySmokeTestsAsync(Assert, WaitUntil);
         Click(LaserButton); await WaitReady();
         AssertFits("connected default window");
         Capture("MillBeam-preview.png");
@@ -1052,6 +1066,9 @@ public partial class MainWindow : Window
         Assert(_log.ToString().Contains("$J=G91 G21 Z0.5 F150") && Math.Abs(Controller.Snapshot.MachinePosition!.Z - zStart.Z - .5) < .003,
             "Z jog uses its own distance and feed independently of XY");
         Assert(DistancePicker.Text == "2" && FeedPicker.Text == "600", "Z jog retains separate XY input values");
+        // Live strip, overrides, input pins, keyboard and hold-to-jog, and touch-plate probing.
+        // These restore the toggle, inputs, plate and overrides they change; the jog inputs are set below.
+        await RunFeatureSmokeTestsAsync(Assert, Click, WaitReady, WaitUntil, action => currentAction = action);
 
         DistancePicker.Text = "12.345678"; FeedPicker.Text = "789.123456";
         ZDistancePicker.Text = "3.456789"; ZFeedPicker.Text = "123.456789";
@@ -1223,8 +1240,10 @@ public partial class MainWindow : Window
         Assert(UpdatesButton.IsEnabled, "Disconnect makes GitHub updates available again");
         Assert(ModePanel.Visibility == Visibility.Collapsed && ModeText.Text.Length == 0, "Disconnect removes redundant mode status");
         AssertStableLayout("final disconnected state");
+        AssertLiveStripOffline(Assert, "Final disconnect");
         LayoutUpdated -= watchLayout;
         Assert(observedLayouts > 50, $"Continuous geometry monitor observed {observedLayouts} layouts across all actions without a transient shift");
+        await RunSavedSettingsSmokeTestsAsync(folder, Assert);
         File.WriteAllLines(Path.Combine(folder, "ui-smoke-results.txt"), checks);
         File.WriteAllText(Path.Combine(folder, "ui-smoke-log.txt"), _log.ToString());
     }
