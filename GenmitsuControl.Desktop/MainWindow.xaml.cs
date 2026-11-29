@@ -626,6 +626,7 @@ public partial class MainWindow : Window
         ZDistanceLabel.Text = $"Z Step ({UnitSymbol})";
         ZFeedLabel.Text = $"Z Feed ({UnitSymbol}/min)";
         SendButton.IsEnabled = connected && !busy;
+        RenderLiveStatus(s);
         string message = _localError ?? s?.Message ?? "Select a serial port and connect, or explore the simulator.";
         bool error = _localError is not null || new[] { "incomplete", "failed", "lost", "timed out", "timeout", "interrupted", "unexpected", "could not", "couldn't", "software stop" }
             .Any(word => message.Contains(word, StringComparison.OrdinalIgnoreCase));
@@ -636,9 +637,9 @@ public partial class MainWindow : Window
             : error ? message : "";
         // Progress and attention stay inside existing controls. No action inserts
         // a row or overlay, so every motion control remains under the pointer.
-        ControllerStateText.ToolTip = attentionMessage.Length > 0
+        ControllerStateText.ToolTip = (attentionMessage.Length > 0
             ? $"Controller: {s?.State ?? "Disconnected"}. {attentionMessage}"
-            : paused ? "Jog paused; Resume continues to the original target." : message;
+            : paused ? "Jog paused; Resume continues to the original target." : message) + StateDescriptionSuffix(s);
         if (error && !alarming && !stale)
         {
             ControllerStateText.Text = "ERROR";

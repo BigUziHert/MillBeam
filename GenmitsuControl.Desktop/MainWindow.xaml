@@ -303,6 +303,7 @@
          <RowDefinition Height="Auto" />
          <RowDefinition Height="*" />
          <RowDefinition Height="Auto" />
+         <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
         <Grid Margin="0,0,0,10" Height="34">
          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
@@ -335,6 +336,118 @@
          <Slider x:Name="PreviewSlider" Grid.Column="5" Minimum="0" Maximum="1" Value="0" Margin="8,0" VerticalAlignment="Center" IsEnabled="False" IsMoveToPointEnabled="True" ValueChanged="PreviewSlider_Changed" AutomationProperties.Name="Toolpath preview position" />
          <Button x:Name="PreviewEndButton" Grid.Column="6" Content="▶|" Click="PreviewEnd_Click" Width="30" MinHeight="34" Padding="2" FontSize="12" IsEnabled="False" AutomationProperties.Name="Preview end" ToolTip="Jump to the end" />
          <TextBlock x:Name="PreviewTimeText" Grid.Column="7" Text="Est. —" MinWidth="86" Margin="12,0,0,0" VerticalAlignment="Center" TextAlignment="Right" FontSize="13" Foreground="{StaticResource Muted}" ToolTip="Estimated job time at programmed feeds, including dwell. Rapids assume 1,000 mm/min; acceleration is excluded. Preview speed does not change job time." />
+        </Grid>
+        <!-- Live readouts and real-time overrides. Every element has a fixed size, so a changing
+             value never reflows the card; this row only takes its 68 px of height from the viewer.
+             Width: at the 1320 px root floor the card content is 560 px wide; the fixed columns
+             use 48 + 104 + 208 + 13 + 36 + 142 = 551 and the star column absorbs the rest. -->
+        <Grid x:Name="LiveStatusStrip" Grid.Row="3" Margin="0,8,0,0">
+         <Grid.Resources>
+          <Style x:Key="LiveCaption" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+           <Setter Property="FontSize" Value="12" />
+           <Setter Property="TextWrapping" Value="NoWrap" />
+           <Setter Property="VerticalAlignment" Value="Center" />
+          </Style>
+          <Style x:Key="LiveReadout" TargetType="TextBlock">
+           <Setter Property="Foreground" Value="{StaticResource Ink}" />
+           <Setter Property="FontFamily" Value="Consolas" />
+           <Setter Property="FontSize" Value="13" />
+           <Setter Property="VerticalAlignment" Value="Center" />
+          </Style>
+          <Style x:Key="OverrideButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+           <Setter Property="Height" Value="26" />
+           <Setter Property="MinHeight" Value="26" />
+           <Setter Property="Padding" Value="0" />
+           <Setter Property="FontSize" Value="12" />
+           <Setter Property="VerticalAlignment" Value="Center" />
+           <Setter Property="IsEnabled" Value="False" />
+           <Setter Property="ToolTipService.ShowOnDisabled" Value="True" />
+          </Style>
+          <Style x:Key="PinChip" TargetType="Border">
+           <Setter Property="Width" Value="16" />
+           <Setter Property="Height" Value="16" />
+           <Setter Property="Margin" Value="0,0,2,0" />
+           <Setter Property="CornerRadius" Value="4" />
+           <Setter Property="BorderThickness" Value="1" />
+           <Setter Property="Background" Value="#F4F7FB" />
+           <Setter Property="BorderBrush" Value="#E1E7F0" />
+          </Style>
+          <Style x:Key="PinLetter" TargetType="TextBlock">
+           <Setter Property="Foreground" Value="#B3BACB" />
+           <Setter Property="FontSize" Value="10" />
+           <Setter Property="FontWeight" Value="SemiBold" />
+           <Setter Property="HorizontalAlignment" Value="Center" />
+           <Setter Property="VerticalAlignment" Value="Center" />
+          </Style>
+         </Grid.Resources>
+         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="48" />
+          <ColumnDefinition Width="104" />
+          <ColumnDefinition Width="208" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="13" />
+          <ColumnDefinition Width="36" />
+          <ColumnDefinition Width="142" />
+         </Grid.ColumnDefinitions>
+         <Grid.RowDefinitions>
+          <RowDefinition Height="28" />
+          <RowDefinition Height="4" />
+          <RowDefinition Height="28" />
+         </Grid.RowDefinitions>
+         <TextBlock x:Name="LiveFeedLabel" Text="Feed" Width="48" Style="{StaticResource LiveCaption}" />
+         <TextBlock x:Name="LiveFeedText" Grid.Column="1" Text="—" Width="104" TextAlignment="Right" Style="{StaticResource LiveReadout}" AutomationProperties.Name="Live feed rate" />
+         <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="6,0,0,0">
+          <Button x:Name="FeedOverrideMinus10" Tag="FeedMinus10" Content="−10" Width="32" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Feed override minus 10 percent"
+                  ToolTip="Feed override −10%. Feed override applies to G1/G2/G3 feed moves immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="FeedOverrideMinus1" Tag="FeedMinus1" Content="−1" Width="28" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Feed override minus 1 percent"
+                  ToolTip="Feed override −1%. Feed override applies to G1/G2/G3 feed moves immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <TextBlock x:Name="FeedOverrideText" Text="—" Width="40" Margin="0,0,2,0" TextAlignment="Center" Style="{StaticResource LiveReadout}" AutomationProperties.Name="Feed override percentage"
+                     ToolTip="Feed override reported by GRBL. It applies to G1/G2/G3 feed moves (10–200%)." />
+          <Button x:Name="FeedOverridePlus1" Tag="FeedPlus1" Content="+1" Width="28" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Feed override plus 1 percent"
+                  ToolTip="Feed override +1%. Feed override applies to G1/G2/G3 feed moves immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="FeedOverridePlus10" Tag="FeedPlus10" Content="+10" Width="32" Margin="0,0,4,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Feed override plus 10 percent"
+                  ToolTip="Feed override +10%. Feed override applies to G1/G2/G3 feed moves immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="FeedOverrideReset" Tag="FeedReset" Content="↺" Width="30" FontSize="15" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Reset feed override to 100 percent"
+                  ToolTip="Feed override back to 100%. Feed override applies to G1/G2/G3 feed moves immediately. GRBL resets overrides to 100% after a reset." />
+         </StackPanel>
+         <Border Grid.Column="4" Grid.RowSpan="3" Width="1" Margin="0,3" Background="#CBD8F1" />
+         <TextBlock x:Name="RapidOverrideLabel" Grid.Column="5" Text="Rapid" Width="36" Style="{StaticResource LiveCaption}" />
+         <StackPanel Grid.Column="6" Orientation="Horizontal">
+          <Button x:Name="RapidOverride25" Tag="RapidQuarter" Content="25%" Width="34" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Rapid override 25 percent"
+                  ToolTip="Rapid override 25%. Rapid override scales G0 moves (25%, 50% or 100%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="RapidOverride50" Tag="RapidHalf" Content="50%" Width="34" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Rapid override 50 percent"
+                  ToolTip="Rapid override 50%. Rapid override scales G0 moves (25%, 50% or 100%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="RapidOverride100" Tag="RapidFull" Content="100%" Width="40" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Rapid override 100 percent"
+                  ToolTip="Rapid override 100%. Rapid override scales G0 moves (25%, 50% or 100%). GRBL resets overrides to 100% after a reset." />
+         </StackPanel>
+         <TextBlock x:Name="LiveSpindleLabel" Grid.Row="2" Text="Spindle" Width="48" Style="{StaticResource LiveCaption}" />
+         <TextBlock x:Name="LiveSpindleText" Grid.Row="2" Grid.Column="1" Text="—" Width="104" TextAlignment="Right" Style="{StaticResource LiveReadout}" AutomationProperties.Name="Live spindle or laser S value" />
+         <StackPanel Grid.Row="2" Grid.Column="2" Orientation="Horizontal" Margin="6,0,0,0">
+          <Button x:Name="SpindleOverrideMinus10" Tag="SpindleMinus10" Content="−10" Width="32" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Spindle or laser override minus 10 percent"
+                  ToolTip="Spindle/laser override −10%. Spindle/laser override scales S immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="SpindleOverrideMinus1" Tag="SpindleMinus1" Content="−1" Width="28" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Spindle or laser override minus 1 percent"
+                  ToolTip="Spindle/laser override −1%. Spindle/laser override scales S immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <TextBlock x:Name="SpindleOverrideText" Text="—" Width="40" Margin="0,0,2,0" TextAlignment="Center" Style="{StaticResource LiveReadout}" AutomationProperties.Name="Spindle or laser override percentage"
+                     ToolTip="Spindle/laser override reported by GRBL. It scales S (10–200%)." />
+          <Button x:Name="SpindleOverridePlus1" Tag="SpindlePlus1" Content="+1" Width="28" Margin="0,0,2,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Spindle or laser override plus 1 percent"
+                  ToolTip="Spindle/laser override +1%. Spindle/laser override scales S immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="SpindleOverridePlus10" Tag="SpindlePlus10" Content="+10" Width="32" Margin="0,0,4,0" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Spindle or laser override plus 10 percent"
+                  ToolTip="Spindle/laser override +10%. Spindle/laser override scales S immediately (10–200%). GRBL resets overrides to 100% after a reset." />
+          <Button x:Name="SpindleOverrideReset" Tag="SpindleReset" Content="↺" Width="30" FontSize="15" Style="{StaticResource OverrideButton}" Click="Override_Click" AutomationProperties.Name="Reset spindle or laser override to 100 percent"
+                  ToolTip="Spindle/laser override back to 100%. Spindle/laser override scales S immediately. GRBL resets overrides to 100% after a reset." />
+         </StackPanel>
+         <TextBlock x:Name="InputPinsLabel" Grid.Row="2" Grid.Column="5" Text="Pins" Width="36" Style="{StaticResource LiveCaption}" />
+         <!-- GRBL's Pn order. Each chip's colour and tooltip come from the latest fresh status report. -->
+         <StackPanel Grid.Row="2" Grid.Column="6" Orientation="Horizontal" VerticalAlignment="Center">
+          <Border x:Name="PinX" Style="{StaticResource PinChip}"><TextBlock Text="X" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinY" Style="{StaticResource PinChip}"><TextBlock Text="Y" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinZ" Style="{StaticResource PinChip}"><TextBlock Text="Z" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinP" Style="{StaticResource PinChip}"><TextBlock Text="P" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinD" Style="{StaticResource PinChip}"><TextBlock Text="D" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinH" Style="{StaticResource PinChip}"><TextBlock Text="H" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinR" Style="{StaticResource PinChip}"><TextBlock Text="R" Style="{StaticResource PinLetter}" /></Border>
+          <Border x:Name="PinS" Style="{StaticResource PinChip}" Margin="0"><TextBlock Text="S" Style="{StaticResource PinLetter}" /></Border>
+         </StackPanel>
         </Grid>
        </Grid>
       </Border>
