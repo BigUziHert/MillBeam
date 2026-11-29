@@ -15,7 +15,7 @@
       </LinearGradientBrush>
      </Border.Background>
      <Grid>
-      <Image x:Name="BrandLogo" Width="252" Height="56" Stretch="Uniform" HorizontalAlignment="Left" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="MillBeam" ToolTip="MillBeam · CNC &amp; Laser Control · PROVerXL 6050 Plus / GRBL 1.1">
+      <Image x:Name="BrandLogo" Width="252" Height="56" Stretch="Uniform" HorizontalAlignment="Left" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="MillBeam" ToolTip="MillBeam · CNC &amp; Laser Control">
        <Image.Source>
         <CroppedBitmap SourceRect="79,117,2023,453">
          <CroppedBitmap.Source>

@@ -893,7 +893,8 @@ public partial class MainWindow : Window
             stableBounds = stationaryControls.Select(Bounds).ToArray();
             resizingForTest = false;
         }
-        Assert(Title.StartsWith("MillBeam") && Icon is not null && BrandLogo.Source is not null, "MillBeam window title, logo and taskbar/window icon are loaded");
+        Assert(Title == "MillBeam · G-code Workspace" && BrandLogo.ToolTip.ToString() == "MillBeam · CNC & Laser Control"
+            && Icon is not null && BrandLogo.Source is not null, "Generic MillBeam title, logo tooltip and taskbar/window icon are loaded");
         var handle = new WindowInteropHelper(this).Handle;
         Assert(SendMessage(handle, 0x007F, (IntPtr)1, IntPtr.Zero) != IntPtr.Zero && SendMessage(handle, 0x007F, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero,
             "Windows receives both large and small MillBeam window icons");
