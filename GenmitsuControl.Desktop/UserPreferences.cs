@@ -64,15 +64,27 @@ internal sealed class UserPreferences
     public WindowPlacement? Window { get; set; }
 
     /// <summary>
-    /// Never throws. A missing, unreadable or malformed file gives defaults; a wrong type or
-    /// out-of-range value resets only that field. Numbers use the ranges the UI accepts.
+    /// Why an existing settings file could not be read (locked, access denied …), or null. These
+    /// are then only defaults, and <see cref="Save"/> refuses to replace the choices still on disk.
+    /// </summary>
+    internal string? ReadFailure { get; private init; }
+
+    /// <summary>
+    /// Never throws. A missing, unreadable or malformed file gives defaults, and an unreadable one
+    /// also sets <see cref="ReadFailure"/>; a wrong type or out-of-range value resets only that
+    /// field. Numbers use the ranges the UI accepts.
     /// </summary>
     internal static UserPreferences Load(string path)
     {
+        JsonObject document;
+        // ReadDocument already maps a missing or malformed file to an empty document, so any
+        // failure here means the file exists and its saved choices are unknown.
+        try { document = GraphicsPreferences.ReadDocument(path); }
+        catch (Exception ex) { return new UserPreferences { ReadFailure = ex.Message }; }
         var preferences = new UserPreferences();
         try
         {
-            if (Child(GraphicsPreferences.ReadDocument(path), Key) is not { } ui) return preferences;
+            if (Child(document, Key) is not { } ui) return preferences;
             preferences.Port = ValidPort(Text(ui, "port"));
             preferences.DisplayInches = Flag(ui, "displayInches");
             preferences.XyStep = ValidJog(ReadJog(ui, "xyStep"), StepPresetCount, MaximumStepMm, DefaultXyStep);
@@ -103,10 +115,13 @@ internal sealed class UserPreferences
 
     /// <summary>
     /// Replaces only "ui" in the shared document, preserving every other key, and writes it
-    /// atomically. Throws on IO failure; an unreadable existing file is never overwritten.
+    /// atomically. Throws on IO failure; an unreadable existing file is never overwritten, nor is
+    /// one that was unreadable when these preferences were loaded, even once it can be read again.
     /// </summary>
     internal void Save(string path)
     {
+        if (ReadFailure is not null)
+            throw new InvalidOperationException("The settings file could not be read at startup, so it is not overwritten this session.");
         var document = GraphicsPreferences.ReadDocument(path);
         document[Key] = ToJson();
         GraphicsPreferences.WriteDocument(path, document);

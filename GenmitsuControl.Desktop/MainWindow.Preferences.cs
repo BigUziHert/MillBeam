@@ -70,6 +70,9 @@ public partial class MainWindow
     internal void SavePreferences()
     {
         _preferencesSaveQueued = false;
+        // Reported at startup: a file that could not be read then may hold choices this session
+        // never saw, so it is left as it is even after it becomes readable again.
+        if (_preferences.ReadFailure is not null) return;
         try
         {
             CapturePreferences();

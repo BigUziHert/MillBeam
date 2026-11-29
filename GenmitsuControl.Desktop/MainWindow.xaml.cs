@@ -80,6 +80,8 @@ public partial class MainWindow : Window
         InitializeKeyboardJog();
         RefreshPorts(_preferences.Port);
         AppendLog("Ready. Connect to a GRBL 1.1 controller, or select Simulator to explore.");
+        if (_preferences.ReadFailure is { } unreadable)
+            AppendLog("[Settings] Saved preferences could not be read, so defaults are used and the file is not overwritten this session: " + unreadable);
         RenderState();
         // Serial traffic never posts one dispatcher operation per response. Input and
         // Stop stay ahead of this bounded, background-priority presentation work.

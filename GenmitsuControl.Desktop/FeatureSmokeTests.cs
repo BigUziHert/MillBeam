@@ -297,7 +297,9 @@ public partial class MainWindow
         var mouseStart = Controller.Snapshot.MachinePosition!;
         act("mouse hold on X+");
         PressJogButton(xPlus);
-        await waitUntil(() => IsHoldJogActive && LogCount("> $J=G91 G21 X2 F600", mouseMark) >= 2 && JogPad.IsEnabled && !LaserButton.IsEnabled,
+        // The first two 2 mm segments go out at once, before the machine moves. A third fits the 5 mm
+        // lead only after a status report shows at least 1 mm of travel, so the release follows real motion.
+        await waitUntil(() => IsHoldJogActive && LogCount("> $J=G91 G21 X2 F600", mouseMark) >= 3 && JogPad.IsEnabled && !LaserButton.IsEnabled,
             "Holding the X+ button past the threshold streams segments while the held pad stays enabled");
         assert(ReleaseJogButton(xPlus) && !IsJogPressActive, "Releasing a held jog button reports a hold, so its click is suppressed");
         await waitUntil(() => !IsHoldJogActive && !_uiBusy && Controller.Snapshot is { CanMutate: true, IsContinuousJogging: false },
@@ -315,7 +317,8 @@ public partial class MainWindow
         var diagonalStart = Controller.Snapshot.MachinePosition!;
         var diagonal = BeginHoldJog("X+Y-");
         assert(IsHoldJogActive && Controller.Snapshot.IsContinuousJogging, "BeginHoldJog registers the continuous jog before it returns");
-        await waitUntil(() => LogCount("> $J=G91 G21 X1.4142 Y-1.4142 F600", diagonalMark) >= 2,
+        // As for the button hold, the third segment waits for reported travel, so EndHoldJog follows motion.
+        await waitUntil(() => LogCount("> $J=G91 G21 X1.4142 Y-1.4142 F600", diagonalMark) >= 3,
             "A diagonal hold streams unit-vector segments of 1.4142 mm per axis at the XY feed");
         act("EndHoldJog");
         EndHoldJog();
@@ -477,7 +480,8 @@ public partial class MainWindow
 
     /// <summary>
     /// Saved settings across windows on a separate settings file: change, save, reopen; then a
-    /// damaged file, duplicate keys, and wrong or out-of-range values. The windows are never shown.
+    /// damaged file, duplicate keys, wrong or out-of-range values, and a file that cannot be read at
+    /// startup. The windows are never shown.
     /// </summary>
     private async Task RunSavedSettingsSmokeTestsAsync(string folder, Action<bool, string> assert)
     {
@@ -626,6 +630,25 @@ public partial class MainWindow
                 "Saving rewrites only the UI object, with valid values, and keeps graphicsDriver and unknown keys");
         }
         finally { mixed.Close(); }
+
+        // A file that exists but cannot be read at startup, here held open without sharing as another
+        // program might, keeps its saved choices: the session never overwrites them with defaults.
+        const string unreadableSettings = """{"graphicsDriver":"OpenGL","ui":{"displayInches":true,"keyboardJog":true}}""";
+        File.WriteAllText(path, unreadableSettings);
+        MainWindow locked;
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            locked = new MainWindow(path);
+        try
+        {
+            assert(locked._preferences.ReadFailure is not null && !locked._displayInches && locked.KeyboardJogToggle.IsChecked != true
+                && locked._log.ToString().Contains("[Settings] Saved preferences could not be read, so defaults are used and the file is not overwritten this session: ", StringComparison.Ordinal),
+                "A settings file that cannot be read at startup gives the defaults and the console says it will not be overwritten");
+            locked.SavePreferences();
+            assert(File.ReadAllText(path) == unreadableSettings, "Once readable again, that file is not overwritten by a save from the same session");
+        }
+        finally { locked.Close(); }
+        assert(File.ReadAllText(path) == unreadableSettings && UserPreferences.Load(path) is { ReadFailure: null, DisplayInches: true, KeyboardJog: true },
+            "Closing that window leaves the saved settings as they were");
         // Each window finishes closing on the dispatcher; let that happen before the test ends.
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
     }
