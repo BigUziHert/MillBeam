@@ -244,11 +244,15 @@
          <Grid Grid.Row="1">
           <Grid.ColumnDefinitions>
            <ColumnDefinition Width="*" />
-           <ColumnDefinition Width="14" />
+           <ColumnDefinition Width="10" />
+           <ColumnDefinition Width="*" />
+           <ColumnDefinition Width="10" />
            <ColumnDefinition Width="*" />
           </Grid.ColumnDefinitions>
           <Button x:Name="SetDatumButton" Click="SetDatum_Click" Content="Set Work" IsEnabled="False" FontSize="15" AutomationProperties.Name="Set Work Datum" ToolTip="Set the current position as G54 work zero. This does not move the machine." MinHeight="34" Padding="8,4" />
           <Button x:Name="ClearDatumButton" Grid.Column="2" Click="ClearDatum_Click" Content="Clear Work" IsEnabled="False" FontSize="15" AutomationProperties.Name="Clear Work Datum" ToolTip="Clear the stored G54 offset and refresh coordinates. This does not move the machine." MinHeight="34" Padding="8,4" />
+          <!-- Opens a settings dialog only; it closes before the probe moves, so Software Stop stays reachable. -->
+          <Button x:Name="ProbeZButton" Grid.Column="4" Click="ProbeZ_Click" Content="Probe Z" IsEnabled="False" FontSize="15" AutomationProperties.Name="Probe Z" ToolTip="Set work Z zero with a touch plate. Opens the probe settings; nothing moves until you press Start probe. The output is then switched off and the bit moves down until it touches the plate." MinHeight="34" Padding="8,4" />
          </Grid>
          <Border Grid.Row="3" Background="#F1F7FF" BorderBrush="#CDDDF7" BorderThickness="1" CornerRadius="12" Padding="9,7">
           <Grid>

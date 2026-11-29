@@ -606,6 +606,7 @@ public partial class MainWindow : Window
         UnlockButton.IsEnabled = !busy;
         WorkButton.Visibility = UnlockButton.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         WorkButton.IsEnabled = canMutate;
+        ProbeZButton.IsEnabled = canMutate;
         StopButton.IsEnabled = connected;
         CancelJogButton.IsEnabled = connected && _controller?.Job.IsActive != true;
         PauseJogButton.IsEnabled = connected && !_pauseResumeInProgress && (s!.CanPauseJog || s.CanResumeJog);
