@@ -17,12 +17,13 @@ public sealed partial class GrblController
     private const int ContinuousJogIdleShortReports = 3;
     private const string ContinuousJogHeartbeatMessage = "Continuous jog stopped: the application stopped confirming the held key/button.";
     // Threads: the UI calls KeepContinuousJogAlive/StopContinuousJogAsync/CancelJogAsync, the
-    // operation streams segments, OnLine completes responses and status, and the poll loop also
-    // requests status. All hold state is under _sync. A release sets the flag under _sync before
-    // its 0x85; WriteBytesAsync re-checks the flag under _sync as it starts a segment write, so no
-    // segment follows a release. Segments go one at a time, each awaiting its response, so at most
-    // one can be parsed after a cancel, and the stop sequence cancels again for it. A disconnect
-    // or reset clears the hold with the session; GRBL then runs out at most the bounded lead.
+    // operation streams segments and requests every status report (the poll loop pauses while a
+    // hold is active), and OnLine completes responses and status. All hold state is under _sync.
+    // A release sets the flag under _sync before its 0x85; WriteBytesAsync re-checks the flag
+    // under _sync as it starts a segment write, so no segment follows a release. Segments go one
+    // at a time, each awaiting its response, so at most one can be parsed after a cancel, and the
+    // stop sequence cancels again for it. A disconnect or reset clears the hold with the session;
+    // GRBL then runs out at most the bounded lead.
     private ContinuousJog? _continuousJog;
 
     private enum ContinuousJogStop { None, Released, Heartbeat, Limit }

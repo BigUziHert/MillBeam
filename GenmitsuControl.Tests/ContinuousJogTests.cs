@@ -107,6 +107,39 @@ internal static partial class Program
             Check(c.Snapshot.MachinePosition!.Y == start.Y && c.Snapshot.MachinePosition.Z == start.Z, "An X jog moved another axis.");
         }));
 
+        await Run("Every status slot during a held continuous jog refills the stream, so the planner never runs dry", async () => await WithJogController(async (c, t) =>
+        {
+            // Time is counted in status slots, not wall-clock time: each '?' first moves the fake
+            // machine 2.6 mm, more than one 200 ms slot at 10 mm/s. After a refill the stream
+            // leaves more than lead − segment = 3 mm queued, so a refill after every report never
+            // runs dry; a slot answered for another requester (the background poll) means two
+            // advances before the next refill, which empties the queue and stops the jog.
+            bool holding = true;
+            int slots = 0, starved = 0;
+            t.BeforeRealtime = value =>
+            {
+                if (value != '?' || !Volatile.Read(ref holding) || t.JogTarget is null) return;
+                Interlocked.Increment(ref slots);
+                t.AdvanceJogBy(2.6);
+                if (t.State == "Idle") Interlocked.Increment(ref starved);
+            };
+            t.Commands.Clear();
+            await using (new JogHold(c))
+            {
+                var jog = c.ContinuousJogAsync(1, 0, 0, 600);
+                await WaitUntil(() => Volatile.Read(ref slots) >= 12, TimeSpan.FromSeconds(8));
+                Check(!c.Snapshot.State.Contains("stale", StringComparison.Ordinal), $"The held jog's own status requests did not keep the status fresh: {c.Snapshot.State}.");
+                Volatile.Write(ref holding, false);
+                await c.StopContinuousJogAsync();
+                await jog.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            Check(starved == 0, $"GRBL ran out of queued jog {starved} times in {slots} status slots: a status slot passed without a refill.");
+            Check(c.Snapshot.Message == "Continuous jog stopped. Controller is Idle." && c.Snapshot.CanMutate, $"Unexpected message: {c.Snapshot.Message}");
+            // The background poll stands aside only while the jog runs.
+            int queries = t.Realtime.Count(b => b == '?');
+            await WaitUntil(() => t.Realtime.Count(b => b == '?') > queries, TimeSpan.FromSeconds(2));
+        }));
+
         await Run("Diagonal continuous jog follows the unit vector; only moving axes set the acceleration", async () =>
         {
             await WithJogController(async (c, t) =>
@@ -574,8 +607,10 @@ internal static partial class Program
             var stopped = c.Snapshot.MachinePosition!;
             double commanded = segments.Sum(x => JogWord(x, 'X'));
             Check(segments.All(x => x == "$J=G91 G21 X4 F1200"), $"Unexpected segment: {segments.FirstOrDefault(x => x != "$J=G91 G21 X4 F1200")}");
-            // About 20 mm/s for 1.2 s; never beyond what was commanded.
-            Check(stopped.X + 200 > 12 && stopped.X + 200 <= commanded + 0.001, $"Moved {stopped.X + 200:0.###} mm of {commanded:0.###} mm commanded.");
+            // The simulator's speed follows Task.Delay resolution (nominally 20 mm/s, about 12.8 mm/s
+            // with Windows' 15.6 ms timer), so require more than two full segments of travel, not a
+            // wall-clock speed; and never beyond what was commanded.
+            Check(stopped.X + 200 > 8 && stopped.X + 200 <= commanded + 0.001, $"Moved {stopped.X + 200:0.###} mm of {commanded:0.###} mm commanded.");
             Check(c.Snapshot.IsIdle && c.Snapshot.Message == "Continuous jog stopped. Controller is Idle.", $"Unexpected state: {c.Snapshot.State}, {c.Snapshot.Message}");
             await Task.Delay(400);
             await c.RefreshAsync();

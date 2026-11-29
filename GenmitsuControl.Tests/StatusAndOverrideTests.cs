@@ -334,6 +334,49 @@ internal static partial class Program
             Check(c.Snapshot.Message.StartsWith("Override could not be delivered: USB cable removed", StringComparison.Ordinal), $"Unexpected message: {c.Snapshot.Message}");
         }));
 
+        await Run("Closing without a reset states the overrides GRBL keeps; a delivered reset restores 100% and says nothing", async () =>
+        {
+            const string Released = "Disconnected. Serial port released for LightBurn.";
+            const string Retained = " The controller last reported overrides of feed 100%, rapid 50% and spindle/laser 200%; they stay active until GRBL is reset or power-cycled.";
+            static void Overridden(FakeTransport t) => t.StatusSuffix = "|Ov:100,50,200";
+            // Closing the port leaves GRBL's overrides in place, so the next sender inherits them.
+            await WithController(async (c, t) =>
+            {
+                var log = new ConcurrentQueue<string>();
+                c.Log += log.Enqueue;
+                t.Realtime.Clear();
+                await c.DisconnectAsync();
+                Check(c.Snapshot.Message == Released + Retained && log.Contains(Released + Retained), $"Unexpected message: {c.Snapshot.Message}");
+                Check(c.Snapshot.SpindleOverride is null && t.Realtime.IsEmpty, "Disconnect wrote to the controller or kept presenting its overrides.");
+            }, setup: Overridden);
+            await WithController(async (c, t) =>
+            {
+                t.Fault("USB cable removed");
+                await WaitUntil(() => !c.Snapshot.Connected && !c.Snapshot.Busy, TimeSpan.FromSeconds(2));
+                Check(c.Snapshot.Message == "Serial connection lost: USB cable removed. Reconnect before continuing." + Retained, $"Unexpected message: {c.Snapshot.Message}");
+            }, setup: Overridden);
+            await WithController(async (c, t) =>
+            {
+                await c.StopAsync();
+                Check(t.Realtime.Contains((byte)0x18) && c.Snapshot.Message.StartsWith("Software stop sent;", StringComparison.Ordinal) &&
+                    !c.Snapshot.Message.Contains("override", StringComparison.Ordinal), $"Unexpected message after a delivered reset: {c.Snapshot.Message}");
+            }, setup: Overridden);
+            await WithController(async (c, t) =>
+            {
+                t.BeforeRealtime = value => { if (value == 0x18) throw new IOException("USB cable removed"); };
+                await c.StopAsync();
+                Check(c.Snapshot.Message.StartsWith("Software stop delivery could not be confirmed: USB cable removed.", StringComparison.Ordinal) &&
+                    c.Snapshot.Message.EndsWith(Retained, StringComparison.Ordinal), $"Unexpected message after an undelivered reset: {c.Snapshot.Message}");
+            }, setup: Overridden);
+            // Nothing to state at 100%, or before GRBL has reported any override.
+            foreach (var suffix in new[] { "|Ov:100,100,100", "" })
+                await WithController(async (c, t) =>
+                {
+                    await c.DisconnectAsync();
+                    Check(c.Snapshot.Message == Released, $"Unexpected message with '{suffix}': {c.Snapshot.Message}");
+                }, setup: t => t.StatusSuffix = suffix);
+        });
+
         await Run("Overrides change a running simulator job without disturbing acknowledgements and are never reset automatically", async () =>
         {
             await using var t = new SimulatedGrblTransport { MotionDuration = TimeSpan.FromMilliseconds(1000) };

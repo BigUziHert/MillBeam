@@ -52,7 +52,7 @@ public sealed partial class GrblController
             string[] parameters = await ReadParametersAsync(token).ConfigureAwait(false);
             await ReadCoordinatesAsync(token).ConfigureAwait(false);
             AxisPosition startMachine, startWork, startG54;
-            double targetWorkZ, targetMachineZ;
+            double targetWorkZ, targetMachineZ, probeFeed;
             string command;
             lock (_sync)
             {
@@ -72,6 +72,9 @@ public sealed partial class GrblController
                 targetMachineZ = targetWorkZ + _wco.Z;
                 CheckTravelLocked(startWork with { Z = targetWorkZ }, startWork);
                 command = string.Create(Invariant, $"G38.2 Z{targetWorkZ:0.###} F{settings.FeedRate:0.###}");
+                // GRBL limits every feed move, the probe included, to the axis maximum rate
+                // ($112, always mm/min), so a slow Z axis takes longer than the requested feed.
+                probeFeed = _settings.TryGetValue(112, out double zMaximumRate) && zMaximumRate > 0 ? Math.Min(settings.FeedRate, zMaximumRate) : settings.FeedRate;
                 // Only a report produced by this probe cycle may set work zero.
                 _lastProbe = null;
                 _message = string.Create(Invariant, $"Probing Z: moving down until the bit touches the plate, at most {settings.MaxTravel:0.###} mm…");
@@ -79,7 +82,11 @@ public sealed partial class GrblController
             Changed();
 
             // GRBL acknowledges G38.2 only when the probe cycle ends; status polling continues.
-            var timeout = TimeSpan.FromMinutes(settings.MaxTravel / settings.FeedRate) + TimeSpan.FromSeconds(30);
+            // A timeout closes the port while the bit may still be moving, so budget the full travel.
+            var timeout = TimeSpan.FromMinutes(settings.MaxTravel / probeFeed) + TimeSpan.FromSeconds(30);
+            string limited = probeFeed < settings.FeedRate
+                ? string.Create(Invariant, $"; GRBL limits the requested {settings.FeedRate:0.###} mm/min to the Z maximum rate ($112).") : ".";
+            WriteLog(string.Create(Invariant, $"Probe cycle: at most {settings.MaxTravel:0.###} mm at {probeFeed:0.###} mm/min{limited} Waiting up to {timeout.TotalSeconds:0.#} s for it to finish."));
             try { await SendCommandAsync(command, token, timeout).ConfigureAwait(false); }
             catch (GrblCommandException ex) when (ex.Response.StartsWith("ALARM:", StringComparison.OrdinalIgnoreCase))
             {

@@ -906,7 +906,10 @@ public sealed partial class GrblController : IAsyncDisposable
             while (!ct.IsCancellationRequested)
             {
                 await Task.Delay(400, ct).ConfigureAwait(false);
-                lock (_sync) if (_homing) continue;
+                // A continuous jog refills GRBL only after its own status report and requests
+                // one every 200 ms slot, which also keeps the snapshot live and detects a dead
+                // link. A slot taken here would double its refill interval and drain the lead.
+                lock (_sync) if (_homing || _continuousJog is not null) continue;
                 await RequestStatusAsync(ct, tolerateHoming: true).ConfigureAwait(false);
             }
         }
@@ -1198,6 +1201,7 @@ public sealed partial class GrblController : IAsyncDisposable
     {
         bool requestHold = false;
         bool stoppedFile = false;
+        string retainedOverrides = "";
         CancellationTokenSource? session = null;
         Task? previousTermination;
         TaskCompletionSource<bool>? completion = null;
@@ -1223,6 +1227,10 @@ public sealed partial class GrblController : IAsyncDisposable
                     if (_job.IsActive) _job = _job with { State = stopJob ? GCodeJobState.Stopped : GCodeJobState.Failed, Message = message };
                     _jobRun = null;
                 }
+                // GRBL keeps overrides until a reset or power-up, so closing the port alone hands
+                // them to the next sender. Captured before the state below is cleared.
+                retainedOverrides = RetainedOverridesNoteLocked();
+                if (!sendReset) message += retainedOverrides;
                 completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 _terminationCompletion = completion;
                 _terminating = true;
@@ -1263,10 +1271,10 @@ public sealed partial class GrblController : IAsyncDisposable
                 try { await WriteBytesAsync([0x18], deadline.Token).ConfigureAwait(false); }
                 catch (Exception ex)
                 {
-                    message = $"Software stop delivery could not be confirmed: {ex.Message}. Queued motion may continue. Use the physical emergency stop. Connection closed.";
+                    message = $"Software stop delivery could not be confirmed: {ex.Message}. Queued motion may continue. Use the physical emergency stop. Connection closed." + retainedOverrides;
                 }
             }
-            else if (sendReset) message = "No active serial connection. Queued motion may continue. Use the physical emergency stop if the machine is moving.";
+            else if (sendReset) message = "No active serial connection. Queued motion may continue. Use the physical emergency stop if the machine is moving." + retainedOverrides;
             await _transport.CloseAsync().ConfigureAwait(false);
         }
         catch (Exception ex) { message += $" Serial-port close failed: {ex.Message}"; }
@@ -1285,6 +1293,15 @@ public sealed partial class GrblController : IAsyncDisposable
             completion!.TrySetResult(true);
         }
     }
+
+    /// <summary>
+    /// A sentence for a closing message when the last Ov report was not 100/100/100, else "".
+    /// Ov arrives only every few reports, hence "last reported".
+    /// </summary>
+    private string RetainedOverridesNoteLocked() =>
+        _feedOverride is { } feed && _rapidOverride is { } rapid && _spindleOverride is { } spindle && (feed, rapid, spindle) != (100, 100, 100)
+            ? string.Create(Invariant, $" The controller last reported overrides of feed {feed}%, rapid {rapid}% and spindle/laser {spindle}%; they stay active until GRBL is reset or power-cycled.")
+            : "";
 
     private async Task<bool> HoldBeforeResetAsync()
     {

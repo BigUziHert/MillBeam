@@ -54,6 +54,23 @@ internal static partial class Program
             Check(pins.Contains("P") && c.Snapshot.InputPins == "", "The probe input was not seen in contact and then released.");
         }));
 
+        await Run("Probe waits for the cycle at the feed GRBL actually runs: the requested feed capped by $112", async () => await WithProbeController(async (c, t) =>
+        {
+            var log = new ConcurrentQueue<string>();
+            c.Log += log.Enqueue;
+            t.Commands.Clear();
+            await c.ProbeZAsync(Plate10 with { FeedRate = 1000 });
+            // 25 mm at the $112 = 100 mm/min GRBL runs takes 15 s, not 1.5 s; the command keeps the requested feed.
+            Check(log.Contains("Probe cycle: at most 25 mm at 100 mm/min; GRBL limits the requested 1000 mm/min to the Z maximum rate ($112). Waiting up to 45 s for it to finish."),
+                $"The probe deadline ignored $112: {log.FirstOrDefault(line => line.StartsWith("Probe cycle", StringComparison.Ordinal))}");
+            Check(LineCommands(t).Contains("G38.2 Z-5 F1000") && t.ProbeFeed == 1000, "The probe command did not carry the requested feed.");
+            // At or below $112 the requested feed applies.
+            log.Clear();
+            await c.ProbeZAsync(Plate10);
+            Check(log.Contains("Probe cycle: at most 25 mm at 50 mm/min. Waiting up to 60 s for it to finish."),
+                $"Unexpected probe deadline: {log.FirstOrDefault(line => line.StartsWith("Probe cycle", StringComparison.Ordinal))}");
+        }, setup: t => t.Settings[112] = 100));
+
         await Run("Probe retract never rises above the height the probe started from", async () => await WithProbeController(async (c, t) =>
         {
             t.Commands.Clear();
