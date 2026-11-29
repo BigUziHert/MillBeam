@@ -75,6 +75,7 @@ public partial class MainWindow : Window
         // Units, jog inputs, view and console choices, history and window placement.
         // Nothing restored here sends a command; the port is only preselected.
         RestorePreferences();
+        InitializeKeyboardJog();
         RefreshPorts(_preferences.Port);
         AppendLog("Ready. Connect to a GRBL 1.1 controller, or select Simulator to explore.");
         RenderState();
@@ -600,7 +601,7 @@ public partial class MainWindow : Window
         PortPicker.IsEnabled = RefreshPortsButton.IsEnabled = !connected && !busy;
         DisconnectButton.IsEnabled = connected;
         MillingButton.IsEnabled = LaserButton.IsEnabled = SetDatumButton.IsEnabled = ClearDatumButton.IsEnabled = canMutate;
-        JogPad.IsEnabled = ZJogPad.IsEnabled = canMutate;
+        JogPad.IsEnabled = ZJogPad.IsEnabled = canMutate || IsJogButtonHeld;
         HomeButton.IsEnabled = connected && !busy && !paused && !pausing && (s!.IsIdle || s.State.StartsWith("Alarm", StringComparison.OrdinalIgnoreCase));
         UnlockButton.Visibility = connected && s!.State == "Alarm" ? Visibility.Visible : Visibility.Collapsed;
         UnlockButton.IsEnabled = !busy;
