@@ -3,7 +3,7 @@ using GenmitsuControl.Core;
 
 namespace GenmitsuControl.Tests;
 
-internal static class Program
+internal static partial class Program
 {
     private static int _passed;
     private static int _failed;
@@ -456,6 +456,7 @@ internal static class Program
 
         await RunJogPauseTests();
         await RunVectorJogTests();
+        await RunStatusAndOverrideTests();
         Console.WriteLine($"\nResults: {_passed} passed; {_failed} failed.");
         return _failed == 0 ? 0 : 1;
     }

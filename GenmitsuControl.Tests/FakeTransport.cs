@@ -50,6 +50,10 @@ internal sealed class FakeTransport : IGrblTransport
     public bool IgnoreWorkMove { get; set; }
     public bool RoundWorkMovesToSteps { get; set; }
     public int OmitWcoAfterWorkForQueries { get; set; }
+    /// <summary>The feed/speed field of every status report, in report units; empty omits it.</summary>
+    public string FeedSpeedField { get; set; } = "FS:0,0";
+    /// <summary>Raw fields appended to every status report, for example "|Pn:P|Ov:100,100,100|A:S".</summary>
+    public string StatusSuffix { get; set; } = "";
     private AxisPosition? _workMoveTarget;
     private int _pendingWcoOmissions;
     private bool _homing;
@@ -218,7 +222,8 @@ internal sealed class FakeTransport : IGrblTransport
         bool includeWco = IncludeWco && _pendingWcoOmissions <= 0;
         if (_pendingWcoOmissions > 0) _pendingWcoOmissions--;
         var position = SuppressPosition ? "" : $"|{(SendWorkPosition ? "WPos" : "MPos")}:{Position(SendWorkPosition ? work : Machine)}";
-        Emit($"<{State}{position}|FS:0,0{(includeWco ? $"|WCO:{Position(wco)}" : "") }>");
+        var feed = FeedSpeedField.Length == 0 ? "" : $"|{FeedSpeedField}";
+        Emit($"<{State}{position}{feed}{(includeWco ? $"|WCO:{Position(wco)}" : "") }{StatusSuffix}>");
     }
     private double Report(double value) => Settings[13] == 1 ? value / 25.4 : value;
     private string Position(AxisPosition position) => $"{Number(Report(position.X))},{Number(Report(position.Y))},{Number(Report(position.Z))}";

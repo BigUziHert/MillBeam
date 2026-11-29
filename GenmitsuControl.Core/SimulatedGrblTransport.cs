@@ -10,7 +10,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private readonly object _gate = new();
     private readonly StringBuilder _input = new();
     private readonly Queue<string> _queuedCommands = new();
-    private readonly Queue<(double[] Target, double Feed)> _plannedMoves = new();
+    private readonly Queue<(double[] Target, double Feed, FeedKind Kind)> _plannedMoves = new();
     private double[]? _plannerEnd;
     private const int PlannerCapacity = 15;
     private readonly SortedDictionary<int, double> _settings = new()
@@ -39,7 +39,15 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private double _programFeed;
     private double _spindle;
     private bool _spindleOn;
+    private bool _spindleCounterClockwise;
+    private bool _flood;
     private double _feed;
+    private FeedKind _feedKind;
+    private int _feedOverride = 100, _rapidOverride = 100, _spindleOverride = 100;
+
+    // GRBL scales G0 by the rapid override and G1/G2/G3 by the feed override;
+    // jogs, homing and dwells are not overridden.
+    private enum FeedKind { Fixed, Rapid, Feed }
 
     public event Action<string>? LineReceived;
     public event Action<Exception>? Faulted;
@@ -50,6 +58,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     /// <summary>Ignore one matching command completely, to test acknowledgement timeout handling.</summary>
     public string? IgnoreNextCommand { get; set; }
     public TimeSpan MotionDuration { get; set; } = TimeSpan.FromMilliseconds(1000);
+    /// <summary>Input pins to report as active (any of XYZPDHRS), for tests. Reported in GRBL's Pn order.</summary>
+    public string TestInputPins { get; set; } = "";
 
     public Task OpenAsync(CancellationToken ct = default)
     {
@@ -60,6 +70,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             if (_open) throw new InvalidOperationException("The simulator is already connected.");
             _open = true;
             _input.Clear();
+            // The startup banner stands for a controller reset, which restores 100%.
+            _feedOverride = _rapidOverride = _spindleOverride = 100;
         }
         Emit("Grbl 1.1h ['$' for help]");
         Emit("[MSG:SIMULATOR - no physical machine connected]");
@@ -91,6 +103,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                     if (_state.StartsWith("Hold", StringComparison.Ordinal))
                     { _held = false; _state = _motionCancellation is not null ? _motionState : "Idle"; }
                 }
+                else if (value is >= 0x90 and <= 0x9D) Override(value);
                 else if (value is (byte)'\r' or (byte)'\n')
                 {
                     if (_input.Length == 0) continue;
@@ -146,7 +159,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         }
         if (command == "$G")
         {
-            lines.Add($"[GC:G{_motionMode} G54 {(_inches ? "G20" : "G21")} {(_incremental ? "G91" : "G90")} G94 {(_spindleOn ? "M3" : "M5")} M9 T{_toolNumber} F{Number(_programFeed / (_inches ? 25.4 : 1))} S{Number(_spindle)}]");
+            lines.Add($"[GC:G{_motionMode} G54 {(_inches ? "G20" : "G21")} {(_incremental ? "G91" : "G90")} G94 {(_spindleOn ? _spindleCounterClockwise ? "M4" : "M3" : "M5")} {(_flood ? "M8" : "M9")} T{_toolNumber} F{Number(_programFeed / (_inches ? 25.4 : 1))} S{Number(_spindle)}]");
             lines.Add("ok");
             return;
         }
@@ -236,6 +249,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                 target[axis] = target[axis] * scale.Value + (incremental.Value ? _machine[axis] : machineCoordinates ? 0 : _g54[axis]);
             StartMotion(target, "Jog", acknowledgeAtEnd: false);
             _feed = feed.Value * scale.Value;
+            _feedKind = FeedKind.Fixed;
             lines.Add("ok");
             return;
         }
@@ -280,8 +294,10 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             if (word.Letter == 'S') _spindle = word.Value;
             // GRBL records T as metadata. It does not move the machine or perform a tool change.
             if (word.Letter == 'T') _toolNumber = (int)word.Value;
-            if (word.Letter == 'M' && word.Value is 3 or 4) _spindleOn = true;
+            if (word.Letter == 'M' && word.Value is 3 or 4) { _spindleOn = true; _spindleCounterClockwise = word.Value == 4; }
             if (word.Letter == 'M' && word.Value is 2 or 5 or 30) _spindleOn = false;
+            if (word.Letter == 'M' && word.Value == 8) _flood = true;
+            if (word.Letter == 'M' && word.Value is 2 or 9 or 30) _flood = false;
         }
         if (values.Any(w => w.Letter == 'G' && w.Value == 4))
         {
@@ -305,12 +321,14 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             // Simulator motion timing is deliberately shortened. Arc endpoints
             // are honored; the desktop viewer supplies the tessellated arc path.
             double feed = _motionMode == 0 ? 1000 : _programFeed;
+            var kind = _motionMode == 0 ? FeedKind.Rapid : FeedKind.Feed;
             if (_motionCancellation is null)
             {
                 StartMotion(target, "Run", acknowledgeAtEnd: false);
                 _feed = feed;
+                _feedKind = kind;
             }
-            else _plannedMoves.Enqueue((target, feed));
+            else _plannedMoves.Enqueue((target, feed, kind));
             _plannerEnd = target;
         }
         lines.Add("ok");
@@ -374,6 +392,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                             {
                                 StartMotion(nextMove.Target, "Run", acknowledgeAtEnd: false);
                                 _feed = nextMove.Feed;
+                                _feedKind = nextMove.Kind;
                             }
                             else _plannerEnd = null;
                             while (_queuedCommands.TryPeek(out var next) && !MustWaitForPlanner(next))
@@ -416,13 +435,60 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         _motionMode = 0;
         _toolNumber = 0;
         _programFeed = _spindle = 0;
-        _spindleOn = false;
+        _spindleOn = _spindleCounterClockwise = _flood = false;
+        _feedOverride = _rapidOverride = _spindleOverride = 100;
         _state = wasMoving || _state == "Alarm" ? "Alarm" : "Idle";
         lines.Add("Grbl 1.1h ['$' for help]");
         if (_state == "Alarm") lines.Add("[MSG:'$H'|'$X' to unlock]");
     }
 
-    private string Status() => $"<{_state}|MPos:{Coordinates(_machine)}|FS:{Number(_held ? 0 : _feed)},{Number(_spindleOn ? _spindle : 0)}|WCO:{Coordinates(_g54)}>";
+    private void Override(byte value)
+    {
+        // GRBL limits feed and spindle overrides to 10–200%; rapid has three fixed levels.
+        static int Clamp(int percent) => Math.Clamp(percent, 10, 200);
+        switch (value)
+        {
+            case 0x90: _feedOverride = 100; break;
+            case 0x91: _feedOverride = Clamp(_feedOverride + 10); break;
+            case 0x92: _feedOverride = Clamp(_feedOverride - 10); break;
+            case 0x93: _feedOverride = Clamp(_feedOverride + 1); break;
+            case 0x94: _feedOverride = Clamp(_feedOverride - 1); break;
+            case 0x95: _rapidOverride = 100; break;
+            case 0x96: _rapidOverride = 50; break;
+            case 0x97: _rapidOverride = 25; break;
+            case 0x99: _spindleOverride = 100; break;
+            case 0x9A: _spindleOverride = Clamp(_spindleOverride + 10); break;
+            case 0x9B: _spindleOverride = Clamp(_spindleOverride - 10); break;
+            case 0x9C: _spindleOverride = Clamp(_spindleOverride + 1); break;
+            case 0x9D: _spindleOverride = Clamp(_spindleOverride - 1); break;
+        }
+    }
+
+    // Real GRBL alternates WCO and Ov between reports; sending both in every
+    // report keeps an unchanged Idle report identical, as tests compare them.
+    private string Status()
+    {
+        double inch = _settings[13] == 1 ? 25.4 : 1;
+        double scale = _feedKind switch { FeedKind.Rapid => _rapidOverride / 100.0, FeedKind.Feed => _feedOverride / 100.0, _ => 1 };
+        double feed = _held ? 0 : _feed * scale / inch;
+        double spindle = _spindleOn ? _spindle * _spindleOverride / 100.0 : 0;
+        if (_settings.TryGetValue(30, out double maximum) && maximum > 0) spindle = Math.Min(spindle, maximum);
+        var status = new StringBuilder($"<{_state}|MPos:{Coordinates(_machine)}|FS:{Number(feed)},{Number(spindle)}");
+        string pins = InputPins();
+        if (pins.Length > 0) status.Append("|Pn:").Append(pins);
+        status.Append("|WCO:").Append(Coordinates(_g54));
+        status.Append(CultureInfo.InvariantCulture, $"|Ov:{_feedOverride},{_rapidOverride},{_spindleOverride}");
+        string accessories = (_spindleOn ? _spindleCounterClockwise ? "C" : "S" : "") + (_flood ? "F" : "");
+        if (accessories.Length > 0) status.Append("|A:").Append(accessories);
+        return status.Append('>').ToString();
+    }
+
+    private string InputPins()
+    {
+        string requested = (TestInputPins ?? "").ToUpperInvariant();
+        return string.Concat("XYZPDHRS".Where(requested.Contains));
+    }
+
     private string Coordinates(double[] values) => string.Join(",", values.Select(value => (value / (_settings[13] == 1 ? 25.4 : 1)).ToString(_settings[13] == 1 ? "0.0000" : "0.000", CultureInfo.InvariantCulture)));
     private static string Number(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
     private static string Normalize(string command) => string.Concat(command.Where(character => !char.IsWhiteSpace(character))).ToUpperInvariant();

@@ -38,6 +38,11 @@ public sealed partial class GrblController : IAsyncDisposable
     private AxisPosition? _machine, _work, _g54, _wco;
     private DateTimeOffset? _lastStatus;
     private DateTimeOffset _lastStatusRequest = DateTimeOffset.MinValue;
+    // FS/F and Pn describe a single report. GRBL sends Ov (with A) only every
+    // 10–20 reports and right after a change, so those are retained between reports.
+    private double? _liveFeed, _liveSpindle;
+    private string? _inputPins, _accessories;
+    private int? _feedOverride, _rapidOverride, _spindleOverride;
     private const double ZeroTolerance = 0.000000001;
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
 
@@ -101,7 +106,15 @@ public sealed partial class GrblController : IAsyncDisposable
                     IsJogPaused = _jog?.Phase == JogPhase.Paused,
                     JogPausing = _jog?.Phase == JogPhase.Pausing,
                     CanPauseJog = _connected && _ready && fresh && !_busy && !_terminating && _state == "Jog" && _jog?.Phase == JogPhase.Running,
-                    CanResumeJog = idle && !_busy && !_terminating && _jog?.Phase == JogPhase.Paused && _machine is not null && _unitsKnown
+                    CanResumeJog = idle && !_busy && !_terminating && _jog?.Phase == JogPhase.Paused && _machine is not null && _unitsKnown,
+                    // A stale speed or pin state must not be presented as live.
+                    LiveFeedRate = fresh ? _liveFeed : null,
+                    LiveSpindleSpeed = fresh ? _liveSpindle : null,
+                    InputPins = fresh ? _inputPins : null,
+                    FeedOverride = _feedOverride,
+                    RapidOverride = _rapidOverride,
+                    SpindleOverride = _spindleOverride,
+                    Accessories = _accessories
                 };
             }
         }
@@ -537,6 +550,61 @@ public sealed partial class GrblController : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// GRBL real-time feed, rapid or spindle/laser override. Like jog cancel it
+    /// bypasses the operation gate, so it also applies during a running or paused
+    /// job, a jog, homing or feed hold. Overrides are never sent automatically:
+    /// the operator owns them, and GRBL restores 100% after a reset or power-up.
+    /// </summary>
+    public async Task SendOverrideAsync(GrblOverride command, CancellationToken ct = default)
+    {
+        var (value, label) = command switch
+        {
+            GrblOverride.FeedReset => ((byte)0x90, "Feed override 100%"),
+            GrblOverride.FeedPlus10 => ((byte)0x91, "Feed override +10%"),
+            GrblOverride.FeedMinus10 => ((byte)0x92, "Feed override -10%"),
+            GrblOverride.FeedPlus1 => ((byte)0x93, "Feed override +1%"),
+            GrblOverride.FeedMinus1 => ((byte)0x94, "Feed override -1%"),
+            GrblOverride.RapidFull => ((byte)0x95, "Rapid override 100%"),
+            GrblOverride.RapidHalf => ((byte)0x96, "Rapid override 50%"),
+            GrblOverride.RapidQuarter => ((byte)0x97, "Rapid override 25%"),
+            GrblOverride.SpindleReset => ((byte)0x99, "Spindle override 100%"),
+            GrblOverride.SpindlePlus10 => ((byte)0x9A, "Spindle override +10%"),
+            GrblOverride.SpindleMinus10 => ((byte)0x9B, "Spindle override -10%"),
+            GrblOverride.SpindlePlus1 => ((byte)0x9C, "Spindle override +1%"),
+            GrblOverride.SpindleMinus1 => ((byte)0x9D, "Spindle override -1%"),
+            _ => throw new ArgumentOutOfRangeException(nameof(command), "Unknown override command; nothing was sent.")
+        };
+        long generation;
+        CancellationToken session;
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_connected || !_ready || _terminating || _session is null) throw new InvalidOperationException("Connect to the controller first.");
+            generation = _generation;
+            session = _session.Token;
+        }
+        WriteLog(string.Create(Invariant, $"> [{label} / 0x{value:X2}]"));
+        // The write gate interleaves this byte between whole job lines. The
+        // session token stops a write still waiting for the gate when Stop,
+        // disconnect or a fault ends this session, so it never reaches another.
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(session, ct);
+        try { await WriteBytesAsync([value], linked.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!IsCurrent(generation))
+        {
+            throw new InvalidOperationException("The connection closed before the override could be confirmed as sent.");
+        }
+        // An override byte has no acknowledgement, so a caller cancellation
+        // cannot desynchronize the command stream; the session stays open.
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // Any other write failure means the serial link is lost.
+            if (IsCurrent(generation)) await TerminateAsync($"Override could not be delivered: {ex.Message}", false).ConfigureAwait(false);
+            throw;
+        }
+    }
+
     /// <summary>Real-time GRBL soft reset. Not a physical emergency stop.</summary>
     public Task StopAsync(CancellationToken ct = default) =>
         TerminateAsync("Software stop sent; connection closed. A reset in motion can raise ALARM:3 and lose position. Reconnect and verify the machine.",
@@ -835,6 +903,8 @@ public sealed partial class GrblController : IAsyncDisposable
         string line = raw.Trim();
         if (line.Length == 0) return;
         bool startupReset = false, jobFault = false;
+        // Error and alarm lines carry their GRBL description; the raw code stays first.
+        string described = GrblCodes.Annotate(line);
         lock (_sync)
         {
             if (!_connected)
@@ -868,7 +938,7 @@ public sealed partial class GrblController : IAsyncDisposable
                     ClearJogLocked();
                     var rejected = _streamResponses.TryDequeue(out var streamed) ? streamed : _pending;
                     if (rejected is { SourceLine: > 0 }) _job = _job with { CurrentSourceLine = rejected.SourceLine };
-                    jobFault = FailActiveJobLocked($"Job rejected: {line}. No further lines will be sent.");
+                    jobFault = FailActiveJobLocked($"Job rejected: {described}. No further lines will be sent.");
                     rejected?.Completion.TrySetException(new GrblCommandException(rejected.Command, line));
                 }
                 else if (line.StartsWith("ALARM:", StringComparison.OrdinalIgnoreCase))
@@ -877,13 +947,13 @@ public sealed partial class GrblController : IAsyncDisposable
                     _state = "Alarm";
                     _lastStatus = null;
                     _pending?.Completion.TrySetException(new GrblCommandException(_pending.Command, line));
-                    _message = $"Controller {line}. Inspect the machine before continuing.";
+                    _message = $"Controller {described}. Inspect the machine before continuing.";
                     jobFault = FailActiveJobLocked(_message);
                 }
                 else _pending?.Lines.Add(line);
             }
         }
-        WriteLog($"< {line}");
+        WriteLog($"< {described}");
         Changed();
         if (startupReset) _ = TerminateAsync("Unexpected controller reset. Operation incomplete; reconnect and check machine position.", false);
         else if (jobFault) _ = TerminateAsync("Job interrupted by controller state or error. Reconnect and inspect the machine.", true);
@@ -903,7 +973,11 @@ public sealed partial class GrblController : IAsyncDisposable
         {
             if (number == 13)
             {
-                if (!_unitsKnown || _settings.GetValueOrDefault(13) != value) InvalidateCoordinatesLocked();
+                if (!_unitsKnown || _settings.GetValueOrDefault(13) != value)
+                {
+                    InvalidateCoordinatesLocked();
+                    _liveFeed = null;
+                }
                 _unitsKnown = true;
             }
             _settings[number] = value;
@@ -921,19 +995,54 @@ public sealed partial class GrblController : IAsyncDisposable
         _state = fields[0];
         _lastStatus = DateTimeOffset.UtcNow;
         AxisPosition? machine = null, work = null;
-        if (_unitsKnown)
+        double? feed = null, spindle = null;
+        // GRBL omits Pn while no input is active, and sends A only with Ov.
+        string pins = "";
+        string? accessories = null;
+        bool overrides = false;
+        foreach (string field in fields.Skip(1))
         {
-            foreach (string field in fields.Skip(1))
+            if (field.StartsWith("WCO:", StringComparison.Ordinal)) { if (_unitsKnown) _wco = ParseAxesLocked(field[4..]); }
+            else if (field.StartsWith("MPos:", StringComparison.Ordinal)) { if (_unitsKnown) machine = ParseAxesLocked(field[5..]); }
+            else if (field.StartsWith("WPos:", StringComparison.Ordinal)) { if (_unitsKnown) work = ParseAxesLocked(field[5..]); }
+            else if (field.StartsWith("FS:", StringComparison.Ordinal) || field.StartsWith("F:", StringComparison.Ordinal))
             {
-                if (field.StartsWith("WCO:", StringComparison.Ordinal)) _wco = ParseAxesLocked(field[4..]);
-                else if (field.StartsWith("MPos:", StringComparison.Ordinal)) machine = ParseAxesLocked(field[5..]);
-                else if (field.StartsWith("WPos:", StringComparison.Ordinal)) work = ParseAxesLocked(field[5..]);
+                string[] values = field[(field.IndexOf(':') + 1)..].Split(',');
+                // Feed follows $13 report units; S is a raw rpm/laser value. Feed in unknown units is withheld.
+                feed = _unitsKnown && ParseRate(values[0]) is { } rate ? rate * (_settings.GetValueOrDefault(13) == 1 ? 25.4 : 1) : null;
+                spindle = field[1] == 'S' && values.Length >= 2 ? ParseRate(values[1]) : null;
             }
+            else if (field.StartsWith("Pn:", StringComparison.Ordinal)) pins = NormalizeFlags(field[3..], "XYZPDHRS");
+            else if (field.StartsWith("Ov:", StringComparison.Ordinal))
+            {
+                string[] values = field[3..].Split(',');
+                if (values.Length >= 3 && int.TryParse(values[0], NumberStyles.None, Invariant, out int feedPercent) &&
+                    int.TryParse(values[1], NumberStyles.None, Invariant, out int rapidPercent) &&
+                    int.TryParse(values[2], NumberStyles.None, Invariant, out int spindlePercent))
+                {
+                    (_feedOverride, _rapidOverride, _spindleOverride) = (feedPercent, rapidPercent, spindlePercent);
+                    overrides = true;
+                }
+            }
+            else if (field.StartsWith("A:", StringComparison.Ordinal)) accessories = NormalizeFlags(field[2..], "SCFM");
         }
         _machine = machine ?? (work is not null && _wco is not null ? Add(work, _wco) : null);
         _work = work ?? (machine is not null && _wco is not null ? Subtract(machine, _wco) : null);
+        _liveFeed = feed;
+        _liveSpindle = spindle;
+        _inputPins = pins;
+        if (accessories is not null) _accessories = accessories;
+        else if (overrides) _accessories = "";
         ValidateJogStatusLocked();
     }
+
+    private static double? ParseRate(string value) =>
+        double.TryParse(value, NumberStyles.Float, Invariant, out double rate) && double.IsFinite(rate) && rate >= 0 ? rate : null;
+
+    // Canonical order first, then any extra letters a GRBL derivative reports,
+    // so a reported input is never hidden just because it is unfamiliar.
+    private static string NormalizeFlags(string value, string order) =>
+        string.Concat(order.Where(value.Contains).Concat(value.Where(flag => flag is >= 'A' and <= 'Z' && !order.Contains(flag)).Distinct()));
 
     private AxisPosition? ParseAxesLocked(string value)
     {
@@ -1040,6 +1149,9 @@ public sealed partial class GrblController : IAsyncDisposable
         _g54 = null;
         _activeSystem = "Unknown";
         _lastStatus = null;
+        _liveFeed = _liveSpindle = null;
+        _inputPins = _accessories = null;
+        _feedOverride = _rapidOverride = _spindleOverride = null;
         InvalidateCoordinatesLocked();
     }
 
