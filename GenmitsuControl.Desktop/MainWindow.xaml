@@ -198,6 +198,50 @@
             <Path Data="M 1 13 L 11 23 L 21 13 M 11 0 L 11 23" Stroke="{StaticResource Ink}" StrokeThickness="2.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
            </Button>
           </StackPanel>
+          <!-- A UI preference, so it can be switched while disconnected; keys only jog when a jog is possible.
+               Fixed height beside the Z buttons; its On/Off text changes inside a fixed-size chip. -->
+          <ToggleButton x:Name="KeyboardJogToggle" Grid.Column="4" Height="118" VerticalAlignment="Center" Padding="3,8" Cursor="Hand"
+                        AutomationProperties.Name="Keyboard jog" ToolTipService.ShowOnDisabled="True" ToolTipService.ShowDuration="30000">
+           <ToggleButton.Template>
+            <ControlTemplate TargetType="ToggleButton">
+             <Border x:Name="ToggleBorder" Background="{StaticResource ButtonFill}" BorderBrush="#BBDFFF" BorderThickness="1" CornerRadius="10" Padding="{TemplateBinding Padding}">
+              <StackPanel VerticalAlignment="Center">
+               <Path Data="M 1.5 0.7 H 22.5 Q 23.3 0.7 23.3 1.5 V 13.5 Q 23.3 14.3 22.5 14.3 H 1.5 Q 0.7 14.3 0.7 13.5 V 1.5 Q 0.7 0.7 1.5 0.7 Z M 4.5 4.5 H 5.5 M 8.5 4.5 H 9.5 M 12.5 4.5 H 13.5 M 16.5 4.5 H 17.5 M 19.5 4.5 H 20 M 6.5 7.5 H 7.5 M 10.5 7.5 H 11.5 M 14.5 7.5 H 15.5 M 18 7.5 H 19 M 7 10.8 H 17"
+                     Stroke="{StaticResource Ink}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" HorizontalAlignment="Center" Margin="0,0,0,7" />
+               <TextBlock Text="Keyboard" Foreground="{StaticResource Ink}" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center" />
+               <TextBlock Text="jog" Foreground="{StaticResource Ink}" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center" />
+               <Border x:Name="StateChip" Width="40" Height="20" Margin="0,8,0,0" CornerRadius="10" Background="#EEF2F8" BorderBrush="#D0D9E9" BorderThickness="1" HorizontalAlignment="Center">
+                <TextBlock x:Name="StateText" Text="Off" Foreground="{StaticResource Muted}" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+               </Border>
+              </StackPanel>
+             </Border>
+             <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ToggleBorder" Property="BorderBrush" Value="#73BCF3" /></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+               <Setter TargetName="ToggleBorder" Property="Background" Value="#FFF3D5" />
+               <Setter TargetName="ToggleBorder" Property="BorderBrush" Value="#F1BB39" />
+               <Setter TargetName="StateChip" Property="Background" Value="#FFC53B" />
+               <Setter TargetName="StateChip" Property="BorderBrush" Value="#F1BB39" />
+               <Setter TargetName="StateText" Property="Text" Value="On" />
+               <Setter TargetName="StateText" Property="Foreground" Value="#573B10" />
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="ToggleBorder" Property="Opacity" Value="0.68" /></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ToggleBorder" Property="BorderBrush" Value="#4A76D6" /><Setter TargetName="ToggleBorder" Property="BorderThickness" Value="2" /></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.48" /></Trigger>
+             </ControlTemplate.Triggers>
+            </ControlTemplate>
+           </ToggleButton.Template>
+           <ToggleButton.ToolTip>
+            <ToolTip>
+             <TextBlock TextWrapping="Wrap" MaxWidth="400">
+              <Run Text="Keyboard jog" FontWeight="SemiBold" /><LineBreak />
+              <Run Text="← / → jog X− / X+, ↑ / ↓ jog Y+ / Y−, Page Up / Page Down jog Z+ / Z−." /><LineBreak />
+              <Run Text="Tap a key for one step with the step and feed below. Hold it for continuous motion at the XY or Z feed; motion stops when you release the key. Esc stops any jog. The jog buttons also jog continuously while held, whether or not this is on." /><LineBreak />
+              <Run Text="Keys act only while this window is active, without Ctrl or Alt, outside text boxes, the jog inputs and open lists, and when a jog is possible. While on, the arrow keys jog instead of orbiting the 3D view." />
+             </TextBlock>
+            </ToolTip>
+           </ToggleButton.ToolTip>
+          </ToggleButton>
           <Grid Grid.Column="0" VerticalAlignment="Center" Grid.ColumnSpan="5" Grid.Row="1">
            <Grid.ColumnDefinitions>
             <ColumnDefinition />
