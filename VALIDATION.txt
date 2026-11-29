@@ -1,3 +1,28 @@
+MillBeam 1.5.0 dev - overrides, probing, hold-to-jog and saved settings (2026-11-29)
+Branch: claude/quirky-fermat-u2syj9, fast-forwarded to dev
+Package: GitHub prerelease built and smoke-tested by the Windows desktop workflow
+
+Adds readable GRBL error, alarm and state descriptions; live feed, spindle or
+laser power, override and input-pin readouts from status reports; feed, rapid
+and spindle overrides as single real-time bytes; Z touch-plate probing with
+G38.2 that changes only G54 Z; keyboard jogging (off by default) and
+hold-to-jog with a bounded lead and a 750 ms heartbeat watchdog; Close file;
+console command history; and saved UI settings in the existing settings.json.
+
+Release build of the desktop project completed with zero warnings or errors
+(compiled on Linux with Windows targeting). All 138 Core protocol and
+simulator checks and all 17 updater checks passed. An independent review of
+the whole change confirmed seven findings, all fixed with new checks: hold-to-
+jog refills no longer compete with the status poll, the probe deadline
+follows the Z maximum rate ($112), Disconnect states overrides GRBL still
+holds, an unreadable settings file is never overwritten, and two hold-to-jog
+smoke checks wait for real travel before releasing. The WPF smoke tests were
+not run locally; the workflow runs them on windows-latest for this push and
+publishes the update only if they pass. Its release includes those reports.
+No physical CNC was tested and no user G-code was changed.
+
+Previous revision's validation follows.
+--------------------------------------------------------------------------
 G-code workspace revision 13 - faster close-up orbit (2026-10-12)
 Branch: codex/gcode-workspace
 Package: release/gcode-workspace-v13/MillBeam.exe
