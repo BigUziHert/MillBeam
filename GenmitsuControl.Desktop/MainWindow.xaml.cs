@@ -67,13 +67,15 @@ public partial class MainWindow : Window
         _settingsPath = settingsPath;
         InitializeComponent();
         JobViewer.RequestedGraphicsDriver = GraphicsPreferences.Load(settingsPath);
+        _preferences = UserPreferences.Load(settingsPath);
         InitializeJobWorkspace();
         ConsoleExpander.Expanded += (_, _) => FlushConsoleOutput();
         foreach (var picker in UnitInputs)
             picker.CustomInputChanged += (_, _) => _unitValues.Remove(picker);
-        // Built-in defaults are selected presets; only user edits are custom values.
-        UpdateUnitInputs(new[] { 1d, 500d, 1d, 500d }, new int?[] { 0, 2, 0, 2 });
-        RefreshPorts();
+        // Units, jog inputs, view and console choices, history and window placement.
+        // Nothing restored here sends a command; the port is only preselected.
+        RestorePreferences();
+        RefreshPorts(_preferences.Port);
         AppendLog("Ready. Connect to a GRBL 1.1 controller, or select Simulator to explore.");
         RenderState();
         // Serial traffic never posts one dispatcher operation per response. Input and
@@ -142,9 +144,9 @@ public partial class MainWindow : Window
         settings.Show();
     }
 
-    private void RefreshPorts()
+    private void RefreshPorts(string? preferred = null)
     {
-        var selected = PortPicker.SelectedItem as string;
+        var selected = preferred ?? PortPicker.SelectedItem as string;
         var ports = SerialGrblTransport.GetPortNames().OrderBy(x => x).ToList();
         ports.Add(SimulatorPort);
         PortPicker.ItemsSource = ports;
@@ -171,6 +173,9 @@ public partial class MainWindow : Window
         _controller.StateChanged += () => QueueControllerStateRefresh(connectedController);
         AppendLog(_usingSimulator ? "SIMULATOR: fresh demo session. No serial port is opened and no physical machine is controlled." : $"Opening {port} at 115200 baud, 8-N-1.");
         await _controller.ConnectAsync();
+        // Only a port that actually connected is preselected at the next start.
+        _preferences.Port = port;
+        QueuePreferencesSave();
     });
 
     private async void Disconnect_Click(object sender, RoutedEventArgs e)
@@ -241,6 +246,9 @@ public partial class MainWindow : Window
     });
 
     private JogPresetPicker[] UnitInputs => new[] { DistancePicker, FeedPicker, ZDistancePicker, ZFeedPicker };
+    // Menu rows pair by position across units, so each metric/inch pair has the same length.
+    private static readonly double[] MetricStepPresets = { 1, 2, 3, 6, 13, 25, 50 }, InchStepPresets = { .03125, .0625, .125, .25, .5, 1, 2 };
+    private static readonly double[] MetricFeedPresets = { 125, 300, 500, 1000, 1500, 2000 }, InchFeedPresets = { 5, 12, 20, 40, 60, 78 };
     private string UnitSymbol => _displayInches ? "in" : "mm";
     private string FormatInput(double millimeters) => (millimeters / (_displayInches ? 25.4 : 1)).ToString("0.########", CultureInfo.CurrentCulture);
 
@@ -271,11 +279,8 @@ public partial class MainWindow : Window
             // retain their canonical physical value, even when they match a preset.
             bool isFeed = i % 2 == 1;
             double[] presets = isFeed
-                ? (_displayInches ? new[] { 5d, 12d, 20d, 40d, 60d, 78d }.Select(inches => inches * 25.4).ToArray()
-                                  : new[] { 125d, 300d, 500d, 1000d, 1500d, 2000d })
-                : _displayInches
-                    ? new[] { .03125, .0625, .125, .25, .5, 1, 2 }.Select(inches => inches * 25.4).ToArray()
-                    : new[] { 1d, 2d, 3d, 6d, 13d, 25d, 50d };
+                ? (_displayInches ? InchFeedPresets.Select(inches => inches * 25.4).ToArray() : MetricFeedPresets)
+                : _displayInches ? InchStepPresets.Select(inches => inches * 25.4).ToArray() : MetricStepPresets;
             var items = presets.Select(value =>
             {
                 string input = FormatInput(value);
@@ -318,6 +323,7 @@ public partial class MainWindow : Window
             UpdateUnitInputs(values, presetIndices);
             _localError = null;
             RenderState();
+            QueuePreferencesSave();
         }
         catch (Exception ex) { ShowError(ex); }
     }
@@ -370,12 +376,67 @@ public partial class MainWindow : Window
         await SendCommandAsync();
     }
 
+    private void CommandInput_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Up or Key.Down) || e.KeyboardDevice.Modifiers != ModifierKeys.None) return;
+        if (NavigateCommandHistory(e.Key == Key.Up ? -1 : 1)) e.Handled = true;
+    }
+
     private async Task SendCommandAsync()
     {
         string command = CommandInput.Text.Trim();
         if (string.IsNullOrEmpty(command)) return;
         if (string.Concat(command.Where(c => !char.IsWhiteSpace(c))).Equals("$X", StringComparison.OrdinalIgnoreCase) && !ConfirmUnlock()) return;
-        await RunUiAsync(async () => { await Controller.SendConsoleAsync(command); CommandInput.Clear(); });
+        await RunUiAsync(async () =>
+        {
+            // Recorded before sending, so a rejected command can be recalled and corrected.
+            AddCommandHistory(command);
+            QueuePreferencesSave();
+            await Controller.SendConsoleAsync(command);
+            CommandInput.Clear();
+        });
+    }
+
+    private const int MaximumCommandHistory = 100;
+    private readonly List<string> _commandHistory = new();
+    private int _commandHistoryIndex = -1;
+    private string _commandHistoryDraft = "";
+    /// <summary>Submitted console commands, oldest first. Recall only fills the input; it never sends.</summary>
+    internal IReadOnlyList<string> CommandHistory => _commandHistory;
+
+    private void AddCommandHistory(string command)
+    {
+        _commandHistoryIndex = -1;
+        _commandHistoryDraft = "";
+        if (_commandHistory.Count > 0 && _commandHistory[^1] == command) return;
+        _commandHistory.Add(command);
+        if (_commandHistory.Count > MaximumCommandHistory) _commandHistory.RemoveRange(0, _commandHistory.Count - MaximumCommandHistory);
+    }
+
+    /// <summary>
+    /// Shows an older (delta &lt; 0) or newer (delta &gt; 0) submitted command in the console input.
+    /// Moving newer than the latest entry restores the text that was being typed. Returns
+    /// false when nothing changed, so the key keeps its normal behaviour.
+    /// </summary>
+    internal bool NavigateCommandHistory(int delta)
+    {
+        if (delta == 0 || _commandHistory.Count == 0) return false;
+        // Editing a recalled command makes it the draft, so browsing on never discards typing.
+        if (_commandHistoryIndex >= _commandHistory.Count
+            || (_commandHistoryIndex >= 0 && CommandInput.Text != _commandHistory[_commandHistoryIndex]))
+            _commandHistoryIndex = -1;
+        if (_commandHistoryIndex < 0)
+        {
+            if (delta > 0) return false;
+            _commandHistoryDraft = CommandInput.Text;
+            _commandHistoryIndex = _commandHistory.Count;
+        }
+        int target = Math.Clamp(_commandHistoryIndex + Math.Sign(delta), 0, _commandHistory.Count);
+        _commandHistoryIndex = target == _commandHistory.Count ? -1 : target;
+        string text = _commandHistoryIndex < 0 ? _commandHistoryDraft : _commandHistory[_commandHistoryIndex];
+        CommandInput.Text = text;
+        CommandInput.CaretIndex = text.Length;
+        return true;
     }
 
     private void ShowError(Exception ex)
@@ -635,6 +696,9 @@ public partial class MainWindow : Window
             _pendingControllerLogs.Clear();
             _pendingLogCharacters = _unreportedDroppedLogs = 0;
         }
+        // Saved before the controller is released. SavePreferences never throws, so a
+        // locked settings file can neither hold the window open nor skip the disconnect.
+        SavePreferences();
         try { if (_controller is not null) await _controller.DisposeAsync(); }
         catch (Exception ex) { AppendLog("ERROR closing connection: " + ex.Message); }
         finally

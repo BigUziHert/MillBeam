@@ -120,6 +120,31 @@ public partial class MainWindow
 
     private void CancelJobImport() => _jobImportCancellation?.Cancel();
 
+    private void CloseJob_Click(object sender, RoutedEventArgs e) => UnloadJob();
+
+    /// <summary>
+    /// Returns the job panel and viewer to the empty workspace. Only the loaded toolpath is
+    /// discarded: no controller command is sent and the machine state is unchanged.
+    /// </summary>
+    internal void UnloadJob()
+    {
+        // Same gate as importing: never while a file is being read, the UI is busy or a job is active.
+        if (_program is null || !CanImportJob) return;
+        string name = _program.Name;
+        StopPreview();
+        _estimateCancellation?.Cancel();
+        _program = _runProgram = _displayedRunProgram = null;
+        JobViewer.SetProgram(null);
+        JobViewer.SetToolPosition(null);
+        PreviewSlider.Value = 0;
+        _previewSpeedIndex = 2;
+        _jobClock.Reset();
+        _jobImportError = null;
+        WorkZeroCheck.IsChecked = false;
+        AppendLog($"[Job] {name} closed. No machine command sent.");
+        RenderJobState();
+    }
+
     private async void DemoJob_Click(object sender, RoutedEventArgs e) =>
         await LoadJobAsync(() => Task.FromResult((ExampleProgram(), "pocket-example.nc")));
 
@@ -248,6 +273,7 @@ public partial class MainWindow
         ImportJobButton.Content = _importing ? "Cancel import" : "Import G-code";
         ImportJobButton.IsEnabled = !_closing && (_importing || CanImportJob);
         DemoJobButton.IsEnabled = CanImportJob;
+        CloseJobButton.IsEnabled = _program is not null && CanImportJob;
         WorkZeroCheck.IsEnabled = ready && !active;
         bool manualToolSetup = _program?.RequiresInitialToolSetup == true;
         WorkZeroCheck.Content = manualToolSetup ? $"Work zero & T{_program!.ToolNumber} installed" : "Work zero & tool checked";
