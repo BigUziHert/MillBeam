@@ -300,13 +300,20 @@ public sealed partial class GrblController
         if (!verified) throw new InvalidOperationException("Verify the Milling or Laser profile before starting a file.");
         if (!_unitsKnown || _activeSystem != "G54" || _work is null || _machine is null || _g54 is null || _wco is null)
             throw new InvalidOperationException("Starting a job requires known G54 work coordinates. Refresh the controller first.");
+        if (!OffsetsAreG54OnlyLocked(parameters))
+            throw new InvalidOperationException("Clear temporary G92 and tool-length offsets before running a file. The job requires an unambiguous G54 origin.");
+    }
+
+    /// <summary>True when the $# lines show zero G92 and tool-length offsets and the reported WCO equals G54.</summary>
+    private bool OffsetsAreG54OnlyLocked(string[] parameters)
+    {
         var g92Line = parameters.FirstOrDefault(x => x.StartsWith("[G92:", StringComparison.Ordinal));
         var tloLine = parameters.FirstOrDefault(x => x.StartsWith("[TLO:", StringComparison.Ordinal));
         var g92 = g92Line is not null && g92Line.EndsWith(']') ? ParseAxesLocked(g92Line[5..^1]) : null;
         bool zeroTlo = tloLine is not null && tloLine.EndsWith(']') &&
             double.TryParse(tloLine[5..^1], System.Globalization.NumberStyles.Float, Invariant, out var tlo) && tlo == 0;
-        if (g92 is null || !g92.IsZero(ZeroTolerance) || !zeroTlo || !SamePosition(_g54, _wco, PositionToleranceLocked()))
-            throw new InvalidOperationException("Clear temporary G92 and tool-length offsets before running a file. The job requires an unambiguous G54 origin.");
+        return g92 is not null && g92.IsZero(ZeroTolerance) && zeroTlo &&
+            _g54 is not null && _wco is not null && SamePosition(_g54, _wco, PositionToleranceLocked());
     }
 
     private void RequireJobLocked(JobRun run)

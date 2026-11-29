@@ -457,6 +457,7 @@ internal static partial class Program
         await RunJogPauseTests();
         await RunVectorJogTests();
         await RunStatusAndOverrideTests();
+        await RunProbeTests();
         Console.WriteLine($"\nResults: {_passed} passed; {_failed} failed.");
         return _failed == 0 ? 0 : 1;
     }

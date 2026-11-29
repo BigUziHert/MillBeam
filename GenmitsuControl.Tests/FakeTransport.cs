@@ -54,6 +54,26 @@ internal sealed class FakeTransport : IGrblTransport
     public string FeedSpeedField { get; set; } = "FS:0,0";
     /// <summary>Raw fields appended to every status report, for example "|Pn:P|Ov:100,100,100|A:S".</summary>
     public string StatusSuffix { get; set; } = "";
+    /// <summary>Machine Z (mm) where G38.2 touches the plate; null means there is nothing to touch.</summary>
+    public double? ProbeSurfaceZ { get; set; }
+    /// <summary>Distance the machine coasts past the trigger point before stopping.</summary>
+    public double ProbeOvershoot { get; set; } = 0.02;
+    /// <summary>Report Pn:P while the machine is at or below the plate surface.</summary>
+    public bool ReportProbePin { get; set; } = true;
+    /// <summary>Acknowledge a contact without the [PRB] report GRBL normally sends first.</summary>
+    public bool OmitProbeReport { get; set; }
+    /// <summary>Deliver each line after a probe alarm (PRB, trailing ok) separately, this much later.</summary>
+    public TimeSpan ProbeReplyInterval { get; set; }
+    /// <summary>Keep the probe cycle running (state Run, no reply) until <see cref="CompleteProbe"/>.</summary>
+    public bool HoldProbe { get; set; }
+    /// <summary>True once the last line of the latest probe reply has been delivered.</summary>
+    public volatile bool ProbeReplyComplete;
+    public double ProbeFeed { get; private set; }
+    /// <summary>Reply to the next matching command only after <see cref="ReplyDelay"/>, from another thread.</summary>
+    public string? DelayReplyTo { get; set; }
+    public TimeSpan ReplyDelay { get; set; }
+    private string _probeReport = "[PRB:0.000,0.000,0.000:0]";
+    private Action? _heldProbe;
     private AxisPosition? _workMoveTarget;
     private int _pendingWcoOmissions;
     private bool _homing;
@@ -74,6 +94,7 @@ internal sealed class FakeTransport : IGrblTransport
         if (CloseDelay > TimeSpan.Zero) await Task.Delay(CloseDelay);
         IsOpen = false;
         _workMoveTarget = null;
+        _heldProbe = null;
         JogTarget = null;
         CloseCount++;
     }
@@ -89,7 +110,7 @@ internal sealed class FakeTransport : IGrblTransport
             BeforeRealtime?.Invoke(b);
             if (b == '?' && _homing) HomingStatusQueries++;
             if (b == '?' && !SuppressStatus && !_homing) SendStatus();
-            if (b == 0x18) { _workMoveTarget = null; JogTarget = null; State = "Idle"; Emit("Grbl 1.1h ['$' for help]"); }
+            if (b == 0x18) { _workMoveTarget = null; _heldProbe = null; JogTarget = null; State = "Idle"; Emit("Grbl 1.1h ['$' for help]"); }
             if (b == 0x85 && State == "Jog") { JogTarget = null; if (!HoldJogCancel) State = "Idle"; }
             if (b == '!') State = "Hold:0";
             return Task.CompletedTask;
@@ -100,6 +121,12 @@ internal sealed class FakeTransport : IGrblTransport
             BeforeCommand?.Invoke(command);
             if (Matches(FailNextCommand, command)) { FailNextCommand = null; Emit("error:9"); continue; }
             if (Matches(DropNextCommand, command)) { DropNextCommand = null; continue; }
+            if (Matches(DelayReplyTo, command))
+            {
+                DelayReplyTo = null;
+                _ = Task.Run(async () => { await Task.Delay(ReplyDelay); if (IsOpen) Execute(command); });
+                continue;
+            }
             Execute(command);
         }
         return Task.CompletedTask;
@@ -118,7 +145,7 @@ internal sealed class FakeTransport : IGrblTransport
             Emit("[G30:0.000,0.000,0.000]");
             Emit($"[G92:{Position(G92)}]");
             Emit($"[TLO:{Number(Report(ToolLength))}]");
-            Emit("[PRB:0.000,0.000,0.000:0]");
+            Emit(_probeReport);
         }
         else if (command == "$G") Emit($"[GC:G0 {ActiveWcs} G17 {(ParserInches ? "G20" : "G21")} G90 G94 M5 M9 T0 F0 S0]");
         else if (Regex.Match(command, @"^\$(\d+)\s*=\s*([-+\d.]+)$") is { Success: true } setting)
@@ -131,7 +158,12 @@ internal sealed class FakeTransport : IGrblTransport
             if (command.Contains("L20", StringComparison.OrdinalIgnoreCase))
                 G54 = new(Machine.X - G92.X, Machine.Y - G92.Y, Machine.Z - G92.Z - ToolLength);
             else if (command.Contains("L2", StringComparison.OrdinalIgnoreCase) && !IgnoreClearG54)
-                G54 = new(0, 0, 0);
+            {
+                // Only the axis words given are written, in the parser's units.
+                double Word(char axis, double current) => Regex.Match(command, $@"{axis}([-+]?[\d.]+)") is { Success: true } word
+                    ? double.Parse(word.Groups[1].Value, CultureInfo.InvariantCulture) * (ParserInches ? 25.4 : 1) : current;
+                G54 = new(Word('X', G54.X), Word('Y', G54.Y), Word('Z', G54.Z));
+            }
             _pendingWcoOmissions = OmitWcoAfterDatumForQueries;
         }
         else if (command == "$H")
@@ -154,7 +186,23 @@ internal sealed class FakeTransport : IGrblTransport
             Machine = new(-2, -2, -2);
             State = "Idle";
         }
-        else if (command == "G21 G90 G54") { ActiveWcs = "G54"; ParserInches = false; }
+        else if (command is "G21 G90 G54" or "G21 G90 G94 G54") { ActiveWcs = "G54"; ParserInches = false; }
+        else if (Regex.Match(command, @"^G38\.2 Z([-+\d.]+) F([\d.]+)$") is { Success: true } probe)
+        {
+            Probe(double.Parse(probe.Groups[1].Value, CultureInfo.InvariantCulture), double.Parse(probe.Groups[2].Value, CultureInfo.InvariantCulture));
+            return;
+        }
+        else if (Regex.Match(command, @"^G21 G90 G54 G0 Z([-+\d.]+)$") is { Success: true } rapid)
+        {
+            ParserInches = false;
+            ActiveWcs = "G54";
+            if (!IgnoreWorkMove)
+            {
+                _workMoveTarget = Machine with { Z = double.Parse(rapid.Groups[1].Value, CultureInfo.InvariantCulture) + G54.Z + G92.Z + ToolLength };
+                State = "Run";
+                if (!HoldWorkMove) CompleteWorkMove();
+            }
+        }
         else if (Regex.Match(command, @"^G21 G90 G54 G1 (X0 Y0|Z([-+\d.]+)) F\d+(?:\.\d+)?$") is { Success: true } move)
         {
             ParserInches = false;
@@ -192,6 +240,69 @@ internal sealed class FakeTransport : IGrblTransport
         Emit("ok");
     }
     public void Emit(string line) => LineReceived?.Invoke(line);
+
+    // GRBL 1.1 mc_probe_cycle: a triggered input raises ALARM:4 without moving; no
+    // contact raises ALARM:5 then reports [PRB:…:0]; the block still ends with 'ok'.
+    private void Probe(double workZ, double feed)
+    {
+        double scale = ParserInches ? 25.4 : 1;
+        var target = Machine with { Z = workZ * scale + G54.Z + G92.Z + ToolLength };
+        ProbeFeed = feed * scale;
+        ProbeReplyComplete = false;
+        if (ProbeSurfaceZ is { } triggered && Machine.Z <= triggered)
+        {
+            State = "Alarm";
+            Reply("ALARM:4", "ok");
+            return;
+        }
+        void Finish()
+        {
+            if (ProbeSurfaceZ is { } plate && target.Z <= plate)
+            {
+                var contact = Machine with { Z = plate };
+                Machine = Machine with { Z = Math.Max(target.Z, plate - ProbeOvershoot) };
+                State = "Idle";
+                _probeReport = $"[PRB:{Position(contact)}:1]";
+                if (OmitProbeReport) Reply("ok");
+                else Reply(_probeReport, "ok");
+                return;
+            }
+            Machine = target;
+            State = "Alarm";
+            _probeReport = $"[PRB:{Position(target)}:0]";
+            Reply("ALARM:5", _probeReport, "ok");
+        }
+        if (!HoldProbe) { Finish(); return; }
+        State = "Run";
+        _heldProbe = Finish;
+    }
+    public void CompleteProbe()
+    {
+        var finish = _heldProbe;
+        _heldProbe = null;
+        HoldProbe = false;
+        if (finish is not null && IsOpen) finish();
+    }
+    private void Reply(params string[] lines)
+    {
+        if (ProbeReplyInterval <= TimeSpan.Zero || lines.Length == 1)
+        {
+            foreach (var line in lines) Emit(line);
+            ProbeReplyComplete = true;
+            return;
+        }
+        Emit(lines[0]);
+        _ = Task.Run(async () =>
+        {
+            foreach (var line in lines.Skip(1))
+            {
+                await Task.Delay(ProbeReplyInterval);
+                if (!IsOpen) return;
+                Emit(line);
+            }
+            ProbeReplyComplete = true;
+        });
+    }
     public void AdvanceJog(double fraction)
     {
         if (JogTarget is not { } target || !IsOpen) return;
@@ -223,7 +334,8 @@ internal sealed class FakeTransport : IGrblTransport
         if (_pendingWcoOmissions > 0) _pendingWcoOmissions--;
         var position = SuppressPosition ? "" : $"|{(SendWorkPosition ? "WPos" : "MPos")}:{Position(SendWorkPosition ? work : Machine)}";
         var feed = FeedSpeedField.Length == 0 ? "" : $"|{FeedSpeedField}";
-        Emit($"<{State}{position}{feed}{(includeWco ? $"|WCO:{Position(wco)}" : "") }{StatusSuffix}>");
+        var pins = ReportProbePin && ProbeSurfaceZ is { } surface && Machine.Z <= surface ? "|Pn:P" : "";
+        Emit($"<{State}{position}{feed}{pins}{(includeWco ? $"|WCO:{Position(wco)}" : "") }{StatusSuffix}>");
     }
     private double Report(double value) => Settings[13] == 1 ? value / 25.4 : value;
     private string Position(AxisPosition position) => $"{Number(Report(position.X))},{Number(Report(position.Y))},{Number(Report(position.Z))}";

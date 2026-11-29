@@ -484,13 +484,31 @@ internal static partial class Program
     {
         private readonly object _gate = new();
         private readonly List<string> _received = new();
+        // Every line, including those a motion delivers later; never cleared.
+        private readonly List<string> _transcript = new();
         public SimulatedGrblTransport Transport { get; }
 
         public SimulatorWire(TimeSpan motionDuration)
         {
             Transport = new SimulatedGrblTransport { MotionDuration = motionDuration };
-            Transport.LineReceived += line => { lock (_gate) _received.Add(line); };
+            Transport.LineReceived += line => { lock (_gate) { _received.Add(line); _transcript.Add(line); } };
             Transport.OpenAsync().GetAwaiter().GetResult();
+        }
+
+        public int Mark() { lock (_gate) return _transcript.Count; }
+
+        /// <summary>Non-status lines received since <paramref name="mark"/>, once <paramref name="last"/> has arrived.</summary>
+        public async Task<string[]> RepliesSince(int mark, string last)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (true)
+            {
+                string[] lines;
+                lock (_gate) lines = _transcript.Skip(mark).Where(line => !line.StartsWith('<')).ToArray();
+                if (lines.Contains(last)) return lines;
+                if (DateTime.UtcNow > deadline) throw new TimeoutException($"'{last}' did not arrive; received [{string.Join(", ", lines)}].");
+                await Task.Delay(10);
+            }
         }
 
         public async Task<string[]> Send(string command) => await Write(Encoding.ASCII.GetBytes(command + "\n"));

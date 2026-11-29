@@ -44,6 +44,14 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private double _feed;
     private FeedKind _feedKind;
     private int _feedOverride = 100, _rapidOverride = 100, _spindleOverride = 100;
+    private double? _probeSurface = -40;
+    private bool _probeMode;
+    private double[] _probePosition = [0, 0, 0];
+    private bool _probeSucceeded;
+    // GRBL reads the probe input at step resolution; a report-level epsilon is enough here.
+    private const double ProbeContactEpsilon = 1e-6;
+    // Deceleration after the trigger: GRBL reports the trigger point, not where it stopped.
+    private const double ProbeOvershoot = 0.02;
 
     // GRBL scales G0 by the rapid override and G1/G2/G3 by the feed override;
     // jogs, homing and dwells are not overridden.
@@ -60,6 +68,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     public TimeSpan MotionDuration { get; set; } = TimeSpan.FromMilliseconds(1000);
     /// <summary>Input pins to report as active (any of XYZPDHRS), for tests. Reported in GRBL's Pn order.</summary>
     public string TestInputPins { get; set; } = "";
+    /// <summary>Machine Z (mm) of the touch plate surface for G38.2; null means there is nothing to touch.</summary>
+    public double? ProbeSurfaceMachineZ { get { lock (_gate) return _probeSurface; } set { lock (_gate) _probeSurface = value; } }
 
     public Task OpenAsync(CancellationToken ct = default)
     {
@@ -153,13 +163,13 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             foreach (var index in new[] { 55, 56, 57, 58, 59, 28, 30, 92 })
                 lines.Add($"[G{index}:0.000,0.000,0.000]");
             lines.Add("[TLO:0.000]");
-            lines.Add("[PRB:0.000,0.000,0.000:0]");
+            lines.Add($"[PRB:{Coordinates(_probePosition)}:{(_probeSucceeded ? 1 : 0)}]");
             lines.Add("ok");
             return;
         }
         if (command == "$G")
         {
-            lines.Add($"[GC:G{_motionMode} G54 {(_inches ? "G20" : "G21")} {(_incremental ? "G91" : "G90")} G94 {(_spindleOn ? _spindleCounterClockwise ? "M4" : "M3" : "M5")} {(_flood ? "M8" : "M9")} T{_toolNumber} F{Number(_programFeed / (_inches ? 25.4 : 1))} S{Number(_spindle)}]");
+            lines.Add($"[GC:{(_probeMode ? "G38.2" : $"G{_motionMode}")} G54 {(_inches ? "G20" : "G21")} {(_incremental ? "G91" : "G90")} G94 {(_spindleOn ? _spindleCounterClockwise ? "M4" : "M3" : "M5")} {(_flood ? "M8" : "M9")} T{_toolNumber} F{Number(_programFeed / (_inches ? 25.4 : 1))} S{Number(_spindle)}]");
             lines.Add("ok");
             return;
         }
@@ -204,11 +214,13 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         }
         if (command.StartsWith("G10", StringComparison.Ordinal))
         {
-            var datum = Regex.Match(command, @"^G10L(2|20)P1X([-+]?(?:\d+(?:\.\d*)?|\.\d+))Y([-+]?(?:\d+(?:\.\d*)?|\.\d+))Z([-+]?(?:\d+(?:\.\d*)?|\.\d+))$");
-            if (!datum.Success) { lines.Add("error:20"); return; }
+            // Like GRBL, only the axis words present are written (probing sets Z alone).
+            var datum = Regex.Match(command, @"^G10L(2|20)P1(?:X([-+]?(?:\d+(?:\.\d*)?|\.\d+)))?(?:Y([-+]?(?:\d+(?:\.\d*)?|\.\d+)))?(?:Z([-+]?(?:\d+(?:\.\d*)?|\.\d+)))?$");
+            if (!datum.Success || !(datum.Groups[2].Success || datum.Groups[3].Success || datum.Groups[4].Success)) { lines.Add("error:20"); return; }
             var setFromPosition = datum.Groups[1].Value == "20";
             for (var axis = 0; axis < 3; axis++)
             {
+                if (!datum.Groups[axis + 2].Success) continue;
                 var desired = double.Parse(datum.Groups[axis + 2].Value, CultureInfo.InvariantCulture) * (_inches ? 25.4 : 1);
                 _g54[axis] = setFromPosition ? _machine[axis] - desired : desired;
             }
@@ -253,6 +265,11 @@ public sealed class SimulatedGrblTransport : IGrblTransport
             lines.Add("ok");
             return;
         }
+        if (command.StartsWith("G38", StringComparison.Ordinal))
+        {
+            ProcessProbe(command, lines);
+            return;
+        }
         if (ProcessProgramCommand(command, lines)) return;
         // Unsupported console commands must never appear to have executed successfully.
         lines.Add("error:20");
@@ -283,7 +300,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         }
         foreach (var word in values.Where(w => w.Letter == 'G'))
         {
-            if (word.Value is 0 or 1 or 2 or 3 or 80) _motionMode = (int)word.Value;
+            if (word.Value is 0 or 1 or 2 or 3 or 80) { _motionMode = (int)word.Value; _probeMode = false; }
             if (word.Value is 20 or 21) _inches = word.Value == 20;
             if (word.Value is 90 or 91) _incremental = word.Value == 91;
         }
@@ -309,6 +326,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         var axisWords = values.Where(w => w.Letter is 'X' or 'Y' or 'Z').ToArray();
         if (axisWords.Length > 0 || (_motionMode is 2 or 3 && values.Any(w => w.Letter is 'I' or 'J')))
         {
+            // Modal G38.2 would probe again; the simulator supports only the explicit probe block.
+            if (_probeMode) { lines.Add("error:20"); return true; }
             if (_motionMode == 80) { lines.Add("error:31"); return true; }
             if (_motionMode != 0 && _programFeed <= 0) { lines.Add("error:22"); return true; }
             var origin = _plannerEnd ?? _machine;
@@ -341,10 +360,58 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         if (_motionState == "Idle") return true; // G4 waits before parsing the next block.
         if (command.StartsWith('$')) return false;
         return _held || _plannedMoves.Count + 1 >= PlannerCapacity ||
-            command.Contains('M') || command.Contains("G4", StringComparison.Ordinal) || command.StartsWith("G10", StringComparison.Ordinal);
+            command.Contains('M') || command.Contains("G4", StringComparison.Ordinal) || command.StartsWith("G10", StringComparison.Ordinal) ||
+            command.StartsWith("G38", StringComparison.Ordinal);
     }
 
-    private void StartMotion(double[] target, string state, bool acknowledgeAtEnd, TimeSpan? requestedDuration = null)
+    /// <summary>
+    /// GRBL G38.2 in the form this application sends: "G38.2 Z… F…" in absolute work
+    /// coordinates. Like GRBL, a triggered input raises ALARM:4 without moving; no
+    /// contact within travel raises ALARM:5 and reports [PRB:…:0]; both still end the
+    /// block with 'ok'. A contact reports the trigger point in machine coordinates.
+    /// </summary>
+    private void ProcessProbe(string command, List<string> lines)
+    {
+        var probe = Regex.Match(command, @"^G38\.2Z([-+]?(?:\d+(?:\.\d*)?|\.\d+))F((?:\d+(?:\.\d*)?|\.\d+))$");
+        if (!probe.Success || _incremental) { lines.Add("error:20"); return; }
+        double scale = _inches ? 25.4 : 1;
+        double targetZ = double.Parse(probe.Groups[1].Value, CultureInfo.InvariantCulture) * scale + _g54[2];
+        double feed = double.Parse(probe.Groups[2].Value, CultureInfo.InvariantCulture) * scale;
+        if (!double.IsFinite(targetZ) || !double.IsFinite(feed)) { lines.Add("error:2"); return; }
+        if (feed <= 0) { lines.Add("error:22"); return; }
+        if (Math.Abs(targetZ - _machine[2]) < 1e-9) { lines.Add("error:33"); return; }
+        _programFeed = feed;
+        _probeMode = true;
+        if (_probeSurface is { } triggered && _machine[2] <= triggered + ProbeContactEpsilon)
+        {
+            _state = "Alarm";
+            lines.Add("ALARM:4");
+            lines.Add("ok");
+            return;
+        }
+        bool contact = _probeSurface is { } plate && targetZ <= plate + ProbeContactEpsilon;
+        var trigger = (double[])_machine.Clone();
+        trigger[2] = contact ? _probeSurface!.Value : targetZ;
+        var stop = (double[])trigger.Clone();
+        if (contact) stop[2] = Math.Max(targetZ, trigger[2] - ProbeOvershoot);
+        StartMotion(stop, "Run", acknowledgeAtEnd: true, finish: completion =>
+        {
+            _probePosition = trigger;
+            _probeSucceeded = contact;
+            if (!contact)
+            {
+                _state = "Alarm";
+                completion.Add("ALARM:5");
+            }
+            completion.Add($"[PRB:{Coordinates(trigger)}:{(contact ? 1 : 0)}]");
+            completion.Add("ok");
+        });
+        // GRBL does not apply the feed override to probe cycles by default.
+        _feed = feed;
+        _feedKind = FeedKind.Fixed;
+    }
+
+    private void StartMotion(double[] target, string state, bool acknowledgeAtEnd, TimeSpan? requestedDuration = null, Action<List<string>>? finish = null)
     {
         CancelMotion();
         _state = state;
@@ -387,7 +454,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
                             _state = "Idle";
                             _feed = 0;
                             _motionCancellation = null;
-                            if (acknowledgeAtEnd) completionLines.Add("ok");
+                            if (finish is not null) finish(completionLines);
+                            else if (acknowledgeAtEnd) completionLines.Add("ok");
                             if (_plannedMoves.TryDequeue(out var nextMove))
                             {
                                 StartMotion(nextMove.Target, "Run", acknowledgeAtEnd: false);
@@ -433,6 +501,7 @@ public sealed class SimulatedGrblTransport : IGrblTransport
         _inches = false;
         _incremental = false;
         _motionMode = 0;
+        _probeMode = false;
         _toolNumber = 0;
         _programFeed = _spindle = 0;
         _spindleOn = _spindleCounterClockwise = _flood = false;
@@ -486,6 +555,8 @@ public sealed class SimulatedGrblTransport : IGrblTransport
     private string InputPins()
     {
         string requested = (TestInputPins ?? "").ToUpperInvariant();
+        // The clip and plate close the probe circuit while the bit rests on the plate.
+        if (_probeSurface is { } surface && _machine[2] <= surface + ProbeContactEpsilon) requested += "P";
         return string.Concat("XYZPDHRS".Where(requested.Contains));
     }
 

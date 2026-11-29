@@ -312,7 +312,7 @@ public sealed partial class GrblController : IAsyncDisposable
             async Task<AxisPosition> Move(string axes, string movingAxes, double speed, AxisPosition target)
             {
                 await MutateAsync(string.Create(Invariant, $"G21 G90 G54 G1 {axes} F{speed:0.###}"), token).ConfigureAwait(false);
-                return await WaitForWorkPositionAsync(target, movingAxes, token).ConfigureAwait(false);
+                return await WaitForWorkPositionAsync(target, movingAxes, "Work return", token).ConfigureAwait(false);
             }
             var verified = start;
             if (traverseZ > start.Z + 1e-9)
@@ -329,7 +329,7 @@ public sealed partial class GrblController : IAsyncDisposable
         }, ct);
     }
 
-    private async Task<AxisPosition> WaitForWorkPositionAsync(AxisPosition target, string movingAxes, CancellationToken ct)
+    private async Task<AxisPosition> WaitForWorkPositionAsync(AxisPosition target, string movingAxes, string movement, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow.AddMinutes(30);
         int idleAwayReports = 0, idleWithoutCoordinates = 0;
@@ -345,7 +345,7 @@ public sealed partial class GrblController : IAsyncDisposable
                     if (_wco is null || _machine is null || _work is null)
                     {
                         if (++idleWithoutCoordinates >= WcoRefreshReportCount)
-                            throw new InvalidOperationException("Work return is Idle, but fresh coordinates and WCO were not received to verify work zero.");
+                            throw new InvalidOperationException($"{movement} is Idle, but fresh coordinates and WCO were not received to verify its position.");
                     }
                     else
                     {
@@ -353,7 +353,7 @@ public sealed partial class GrblController : IAsyncDisposable
                         if ("XYZ".All(axis => Math.Abs(AxisValue(_work, axis) - AxisValue(target, axis)) <=
                             tolerance + (movingAxes.Contains(axis) ? .5 * StepResolutionLocked(axis) : 0))) return _work;
                         if (++idleAwayReports >= 3)
-                            throw new InvalidOperationException("Work return stopped short of its requested position. Remaining moves were cancelled.");
+                            throw new InvalidOperationException($"{movement} stopped short of its requested position. Remaining moves were cancelled.");
                     }
                 }
                 else if (_state == "Run")
@@ -361,10 +361,10 @@ public sealed partial class GrblController : IAsyncDisposable
                     idleAwayReports = idleWithoutCoordinates = 0;
                 }
                 else
-                    throw new InvalidOperationException($"Work return interrupted; controller state is {_state}.");
+                    throw new InvalidOperationException($"{movement} interrupted; controller state is {_state}.");
             }
         }
-        throw new TimeoutException("Work return did not finish within 30 minutes. Check controller state; use Software Stop to abort movement if needed.");
+        throw new TimeoutException($"{movement} did not finish within 30 minutes. Check controller state; use Software Stop to abort movement if needed.");
     }
 
     public Task JogAsync(char axis, double distance, double feed, CancellationToken ct = default)
@@ -728,13 +728,14 @@ public sealed partial class GrblController : IAsyncDisposable
         await ReadModalAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task ReadParametersAsync(CancellationToken ct)
+    private async Task<string[]> ReadParametersAsync(CancellationToken ct)
     {
         lock (_sync) _g54 = null;
         string[] lines = await SendCommandAsync("$#", ct).ConfigureAwait(false);
         lock (_sync)
             if (_g54 is null || !lines.Any(l => l.StartsWith("[G54:", StringComparison.Ordinal)))
                 throw new InvalidOperationException("Offset readback did not include a valid G54 offset.");
+        return lines;
     }
 
     private async Task ReadModalAsync(CancellationToken ct)
@@ -930,11 +931,13 @@ public sealed partial class GrblController : IAsyncDisposable
                 ParseDataLocked(line);
                 if (line == "ok")
                 {
+                    ++_responseCount;
                     if (_streamResponses.TryDequeue(out var streamed)) streamed.Completion.TrySetResult([]);
                     else _pending?.Completion.TrySetResult(_pending.Lines.ToArray());
                 }
                 else if (line.StartsWith("error:", StringComparison.OrdinalIgnoreCase))
                 {
+                    ++_responseCount;
                     ClearJogLocked();
                     var rejected = _streamResponses.TryDequeue(out var streamed) ? streamed : _pending;
                     if (rejected is { SourceLine: > 0 }) _job = _job with { CurrentSourceLine = rejected.SourceLine };
@@ -946,7 +949,10 @@ public sealed partial class GrblController : IAsyncDisposable
                     ClearJogLocked();
                     _state = "Alarm";
                     _lastStatus = null;
-                    _pending?.Completion.TrySetException(new GrblCommandException(_pending.Command, line));
+                    // GRBL still ends a probe block failed by its alarm with 'ok'. Mark
+                    // that this command's own response is still to come.
+                    if (_pending is not null && _pending.Completion.TrySetException(new GrblCommandException(_pending.Command, line)))
+                        _alarmResponseMark = _responseCount;
                     _message = $"Controller {described}. Inspect the machine before continuing.";
                     jobFault = FailActiveJobLocked(_message);
                 }
@@ -977,6 +983,7 @@ public sealed partial class GrblController : IAsyncDisposable
                 {
                     InvalidateCoordinatesLocked();
                     _liveFeed = null;
+                    _lastProbe = null;
                 }
                 _unitsKnown = true;
             }
@@ -987,6 +994,7 @@ public sealed partial class GrblController : IAsyncDisposable
         if (line.StartsWith("[GC:", StringComparison.Ordinal) && line.EndsWith(']'))
             foreach (string mode in line[4..^1].Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 if (mode is "G54" or "G55" or "G56" or "G57" or "G58" or "G59") _activeSystem = mode;
+        ParseProbeLocked(line);
     }
 
     private void ParseStatusLocked(string line)
@@ -1152,6 +1160,7 @@ public sealed partial class GrblController : IAsyncDisposable
         _liveFeed = _liveSpindle = null;
         _inputPins = _accessories = null;
         _feedOverride = _rapidOverride = _spindleOverride = null;
+        _lastProbe = null;
         InvalidateCoordinatesLocked();
     }
 
